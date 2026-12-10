@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import datetime as _dt
 from dataclasses import asdict, dataclass, field
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from .classification import NON_FLOW, OPEX, OPENING, REVENUE, classify
+from .classification import NON_FLOW, OPENING, OPERATING_REVENUE, Rules, classify, flag_one_offs
 from .loader import LoadResult, parse_dates
 from .utils import fmt_money, md_table, month_label
 
-CLEAN_COLUMNS = ["date", "month", "description", "counterparty", "category", "std_category", "flow",
-                 "amount", "balance", "source", "source_row", "granularity", "classified_by"]
+CLEAN_COLUMNS = ["date", "month", "description", "counterparty", "reference_id", "payment_method", "category",
+                 "sub_category", "std_category",
+                 "flow", "amount", "balance", "source", "source_row", "granularity", "classified_by", "one_off"]
 
 
 class DataValidationError(Exception):
@@ -32,17 +34,23 @@ class Issue:
 class ValidationReport:
     files_read: list[str] = field(default_factory=list)
     layouts: dict[str, str] = field(default_factory=dict)
+    files_excluded: dict[str, str] = field(default_factory=dict)
+    settings: dict = field(default_factory=dict)       # what was taken from company_profile.json
     rows_loaded: int = 0
     rows_valid: int = 0
     date_start: str | None = None
     date_end: str | None = None
+    data_first_date: str | None = None                 # first / last transaction actually in the data
+    data_last_date: str | None = None
     months: list[str] = field(default_factory=list)
     full_months: list[str] = field(default_factory=list)
     partial_months: list[str] = field(default_factory=list)
     empty_months: list[str] = field(default_factory=list)
     classification_methods: dict[str, int] = field(default_factory=dict)
     data_quality_score: int = 0
+    data_quality: dict = field(default_factory=dict)     # evidence behind the score (see vcfo/reconciliation.py)
     issues: list[Issue] = field(default_factory=list)
+    document_payments: Any = None                        # ledger rows with a document reference (not serialised)
 
     def add(self, level: str, code: str, message: str, count: int = 0, examples: list[str] | None = None):
         self.issues.append(Issue(level, code, message, count, (examples or [])[:5]))
@@ -57,6 +65,7 @@ class ValidationReport:
 
     def to_dict(self) -> dict:
         d = asdict(self)
+        d.pop("document_payments", None)
         d["error_count"] = len(self.errors)
         d["warning_count"] = len(self.warnings)
         return d
@@ -66,9 +75,14 @@ def _examples(df: pd.DataFrame, n: int = 5) -> list[str]:
     return [f"{r.source} row {r.source_row}" for r in df.head(n).itertuples()]
 
 
-def preprocess(load: LoadResult, today: _dt.date | None = None,
-               date_format: str = "auto") -> tuple[pd.DataFrame, ValidationReport]:
-    rep = ValidationReport(files_read=list(load.files_read), layouts=dict(load.layouts))
+def preprocess(load: LoadResult, today: _dt.date | None = None, date_format: str = "auto",
+               period: tuple[str, str] | None = None,
+               rules: Rules | None = None,
+               one_off: dict | None = None) -> tuple[pd.DataFrame, ValidationReport]:
+    """Clean and classify the loaded rows. period: (start, end) ISO dates from the settings file; rows
+    outside it are removed and every month of it is reported, including months with no data."""
+    rep = ValidationReport(files_read=list(load.files_read), layouts=dict(load.layouts),
+                           files_excluded=dict(load.files_excluded))
     for li in load.issues:
         rep.add(li.level, "load", f"[{li.source}] {li.message}")
 
@@ -121,22 +135,47 @@ def preprocess(load: LoadResult, today: _dt.date | None = None,
                 int(ancient.sum()), _examples(df[ancient]))
     df = df[~ancient]
 
+    # Ledger rows that point at a document (invoice / bill ID), kept before the period filter: settling an
+    # invoice issued before the period, or receipts before it, decide the opening receivables.
+    if "reference_id" in df.columns:
+        refs = df["reference_id"].fillna("").astype(str).str.strip()
+        rep.document_payments = df.loc[refs != "", ["date", "amount", "source", "source_row"]].assign(
+            reference_id=refs[refs != ""])
+
+    # ---- analysis period from the settings file
+    if period is not None:
+        p_start, p_end = pd.Timestamp(period[0]), pd.Timestamp(period[1])
+        outside = (df["date"] < p_start) | (df["date"] > p_end + pd.Timedelta(days=1) - pd.Timedelta(seconds=1))
+        if outside.any():
+            rep.add("info", "outside_period", f"Rows dated outside the analysis period {period[0]} to {period[1]} "
+                    "(company_profile.json data_period) were left out.", int(outside.sum()), _examples(df[outside]))
+        df = df[~outside]
+        if df.empty:
+            raise DataValidationError(f"No rows fall inside the analysis period {period[0]} to {period[1]} set in "
+                                      "company_profile.json data_period.")
+
     if df.empty:
         raise DataValidationError("All rows failed validation (dates/amounts). See the validation report.")
 
-    # ---- classification
-    cls = [classify(c, d, a) for c, d, a in zip(df["category_raw"], df["description"], df["amount"])]
+    # ---- direction and classification
+    # Direction (money in / out) is the amount's sign, which the loader set from the type or debit/credit
+    # columns, or the signed amount itself. Nothing below changes it, and descriptions are never read.
+    for col in ("account_code", "sub_category", "reference_id", "payment_method"):
+        if col not in df.columns:
+            df[col] = ""
+        df[col] = df[col].fillna("")
+    df["direction"] = np.where(df["amount"] > 0, 1, -1)
+    cls = [classify(c, d, a, sc, rules, dt) for c, d, a, sc, dt in
+           zip(df["category_raw"], df["direction"], df["account_code"], df["sub_category"], df["date"])]
     df = df.assign(category=[c[0] for c in cls], std_category=[c[1] for c in cls],
                    flow=[c[2] for c in cls], classified_by=[c[3] for c in cls])
 
-    # ---- sign sanity: a signed-amount file with no negatives probably lists expenses as positives
+    # ---- a signed-amount file with no negatives and no type column: report it, do not guess
     for src, g in df.groupby("source"):
         if g["sign_mode"].iloc[0] == "signed" and len(g) >= 5 and (g["amount"] < 0).sum() == 0:
-            flip = g.index[g["flow"].isin([OPEX]) | (g["flow"] == "investing") | (g["flow"] == "financing_outflow")]
-            df.loc[flip, "amount"] = -df.loc[flip, "amount"].abs()
-            rep.add("warning", "sign_inferred", f"[{src}] has no negative amounts, so direction was inferred "
-                    "from the category: expense-type rows were made negative (money out). Check this is right.",
-                    len(flip))
+            rep.add("warning", "no_direction", f"[{src}] has no negative amounts and no type or debit/credit column, "
+                    "so every row was read as money in. If some rows are costs, add a type column (income / "
+                    "expense) or sign the amounts.", len(g))
 
     # ---- duplicates
     key = ["date", "amount", "description", "category"]
@@ -163,12 +202,19 @@ def preprocess(load: LoadResult, today: _dt.date | None = None,
     df = df.sort_values(["date", "source", "source_row"], kind="stable").reset_index(drop=True)
     df["month"] = df["date"].dt.to_period("M")
     df["duplicate_flag"] = df.duplicated(key, keep="first")
+    o = one_off or {}
+    df["one_off"] = flag_one_offs(df, o.get("max_months", 1), o.get("one_off_categories"),
+                                  o.get("recurring_categories"))
 
     # ---- coverage
     flows = df[~df["flow"].isin(NON_FLOW)]
     if flows.empty:
         raise DataValidationError("No revenue, expense or financing transactions remain after validation.")
-    months = pd.period_range(flows["month"].min(), flows["month"].max(), freq="M")
+    if period is not None:
+        months = pd.period_range(pd.Timestamp(period[0]).to_period("M"), pd.Timestamp(period[1]).to_period("M"),
+                                 freq="M")
+    else:
+        months = pd.period_range(flows["month"].min(), flows["month"].max(), freq="M")
     rep.months = [str(m) for m in months]
     counts = flows.groupby("month").size().reindex(months, fill_value=0)
     rep.empty_months = [str(m) for m, c in counts.items() if c == 0]
@@ -181,12 +227,14 @@ def preprocess(load: LoadResult, today: _dt.date | None = None,
     txn = flows[flows["granularity"] == "transaction"]
     if not txn.empty and len(months) > 1 and (flows["granularity"] == "transaction").all():
         median_count = counts[counts > 0].median()
-        first_m, last_m = months[0], months[-1]
         start, end = txn["date"].min(), txn["date"].max()
-        if start.day > 7 and counts[first_m] < 0.6 * median_count:
-            partial.add(str(first_m))
-        if end.day < last_m.days_in_month - 6 and counts[last_m] < 0.6 * median_count:
-            partial.add(str(last_m))
+        start_m, end_m = start.to_period("M"), end.to_period("M")
+        # months of the settings period before the data starts / after it ends hold no data at all
+        partial.update(str(m) for m in months if m < start_m or m > end_m)
+        if start.day > 7 and counts[start_m] < 0.6 * median_count:
+            partial.add(str(start_m))
+        if end.day < end_m.days_in_month - 6 and counts[end_m] < 0.6 * median_count:
+            partial.add(str(end_m))
     rep.partial_months = sorted(partial)
     rep.full_months = [m for m in rep.months if m not in partial]
     if partial:
@@ -195,37 +243,39 @@ def preprocess(load: LoadResult, today: _dt.date | None = None,
                 + ". They count toward totals but are excluded from trends, burn-rate averages and forecast "
                 "training so they do not distort run-rates.")
 
-    rep.date_start = str(df["date"].min().date())
-    rep.date_end = str(df["date"].max().date())
+    rep.data_first_date = str(df["date"].min().date())
+    rep.data_last_date = str(df["date"].max().date())
+    # the reporting period is the settings period, not the first / last transaction
+    rep.date_start = period[0] if period is not None else rep.data_first_date
+    rep.date_end = period[1] if period is not None else rep.data_last_date
     if len(rep.full_months) < 3:
         rep.add("warning", "short_history", f"Only {len(rep.full_months)} full month(s) of data: trends and "
                 "forecasts will be low-confidence. 6-12+ months is recommended.")
 
     # ---- classification quality
     rep.classification_methods = {k: int(v) for k, v in df["classified_by"].value_counts().items()}
-    fallback = df["classified_by"] == "sign-fallback"
+    fallback = df["classified_by"] == "direction-fallback"
     if fallback.any():
         share = fallback.mean()
         level = "warning" if share > 0.10 else "info"
         rep.add(level, "unclassified", f"{fallback.sum()} rows ({share:.0%}) matched no category rule and were "
-                "classified by sign only (inflow = income, outflow = expense). Adding a Category column improves "
-                "accuracy.", int(fallback.sum()), [f"{r.description[:40]} ({r.amount:,.2f})"
+                "classified by direction only (money in = other_income, money out = operating_expense). Add a Category or "
+                "account code column, or classification_rules / chart_of_accounts in company_profile.json to "
+                "improve "
+                "accuracy.", int(fallback.sum()), [f"{r.description[:40]} ({fmt_money(r.amount, '', 2)})"
                                                    for r in df[fallback].head(5).itertuples()])
 
     opening = df[df["flow"] == OPENING]
     if not opening.empty:
         rep.add("info", "opening_balance", f"Opening balance line(s) found: {fmt_money(opening['amount'].sum())}. "
                 "Used as starting cash, not as income.")
-    if (df["flow"] == REVENUE).sum() == 0:
-        rep.add("warning", "no_revenue", "No revenue transactions were identified.")
+    if (df["flow"] == OPERATING_REVENUE).sum() == 0:
+        rep.add("warning", "no_revenue", "No operating revenue entries were identified.")
 
     rep.rows_valid = len(df)
 
-    # ---- data quality score (transparent formula, also printed in the report)
-    completeness = rep.rows_valid / rep.rows_loaded if rep.rows_loaded else 0
-    penalty = 20 * float(fallback.mean()) + 5 * min(len(rep.empty_months), 4) \
-        + (10 if len(rep.full_months) < 6 else 0) + 2 * min(len(rep.warnings), 5)
-    rep.data_quality_score = int(max(0, min(100, round(100 * completeness - penalty))))
+    # The data quality score is set by the orchestrator from evidence (vcfo/reconciliation.py): summary figures
+    # the ledger reproduces, unclassified money and component differences.
 
     return df[CLEAN_COLUMNS + ["duplicate_flag"]], rep
 
@@ -233,16 +283,30 @@ def preprocess(load: LoadResult, today: _dt.date | None = None,
 def render_validation_report(rep: ValidationReport, tx: pd.DataFrame, sym: str) -> str:
     lines = ["# Data Validation & Preprocessing Report", "",
              f"- **Files read:** {', '.join(rep.files_read) or 'none'}",
+             *([f"- **Settings file:** {st['file']}: currency {st['currency']} ({st['currency_symbol']}), "
+                f"period {st['period_start']} to {st['period_end']}, opening cash "
+                f"{fmt_money(st['opening_cash'], st['currency_symbol'], 2)} ({st['opening_cash_source']})"]
+               if (st := rep.settings) else []),
              f"- **Rows loaded / valid:** {rep.rows_loaded:,} / {rep.rows_valid:,}",
-             f"- **Date range:** {rep.date_start} to {rep.date_end} ({len(rep.months)} months, "
-             f"{len(rep.full_months)} full)",
+             f"- **Reporting period (settings):** {rep.date_start} to {rep.date_end} ({len(rep.months)} months, "
+             f"{len(rep.full_months)} full); transactions in the data run from {rep.data_first_date} to "
+             f"{rep.data_last_date}",
              f"- **Data quality score:** {rep.data_quality_score}/100", "",
+             "## Files not added to the money table", "",
+             (md_table(["File", "Reason"], rep.files_excluded.items(), "ll") if rep.files_excluded else
+              "None: every file was used."), "",
+             "Each file's role (TRANSACTIONAL, AGGREGATE, MASTER, BALANCE) and the evidence for it is in "
+             "`output/data/file_roles.json`.", "",
              "## Detected layouts", "",
              md_table(["Source", "Layout"], rep.layouts.items(), "ll"), "",
              "## Classification", "",
-             "Each row is mapped to a standard category and a cash-flow class (revenue, operating expense, "
-             "investing, financing, transfer) using keyword rules on the Category column first, then the "
-             "Description. Rows matching no rule fall back to their sign.", "",
+             "Each entry gets exactly one class: operating_revenue, other_income, operating_expense, investing, "
+             "financing or transfer. Only structured fields are used, in this order: rules on the sub-category "
+             "then the category label (configured classification_rules first, then the built-in generic rules; "
+             "only a class that agrees with the entry's direction), the chart_of_accounts mapping (account code, "
+             "sub-category, category), and finally the direction alone (money out = operating_expense, money in = "
+             "other_income). Descriptions and vendor names are never used. The direction comes from the type or "
+             "debit/credit column, or the amount's sign, and is never changed.", "",
              md_table(["Method", "Rows"], rep.classification_methods.items()), "",
              md_table(["Flow class", "Rows", "Net amount"],
                       [(f, int(len(g)), fmt_money(g["amount"].sum(), sym, 2))
@@ -256,7 +320,50 @@ def render_validation_report(rep: ValidationReport, tx: pd.DataFrame, sym: str) 
         lines.append(f"- **{icon}** `{i.code}`{cnt}: {i.message}")
         if i.examples:
             lines.append(f"  - Examples: {'; '.join(i.examples)}")
-    lines += ["", "## Data quality score formula", "",
-              "`score = 100 x (valid rows / loaded rows) - 20 x (share of rows classified by sign only) "
-              "- 5 x (empty months, max 4) - 10 if fewer than 6 full months - 2 x (warnings, max 5)`", ""]
+    lines += ["", *render_data_quality(rep.data_quality, sym)]
     return "\n".join(lines)
+
+
+def render_data_quality(dq: dict, sym: str, heading: str = "## Data quality score", max_rows: int = 40) -> list[str]:
+    """Evidence behind the score: summary figures reproduced, unclassified money, component differences."""
+    if not dq:
+        return [heading, "", "Not computed.", ""]
+    c, rec = dq["components"], dq["reconciliation"]
+    rs = c["reproduced_share"]
+    L = [heading, "",
+         f"**{dq['score']}/100.** Formula: `{dq['formula']}`.", "",
+         md_table(["Evidence", "Value", "Penalty"], [
+             ("Summary figures reproduced from the ledger / invoices",
+              f"{c['summary_figures_reproduced']} of {c['summary_figures_checked']}"
+              + (f" ({rs:.1%})" if rs is not None else " (no summary files)"),
+              f"-{dq['penalties']['summary figures not reproduced']:g}"),
+             ("Money classified by direction only (no category rule)",
+              f"{c['unclassified_share_of_money']:.1%} ({c['unclassified_rows']} rows)",
+              f"-{dq['penalties']['unclassified money']:g}"),
+             ("Component differences (total agrees, breakdown does not)", c["component_differences"],
+              f"-{dq['penalties']['component differences']:g}"),
+             ("Rows valid after validation", f"{c['valid_row_share']:.1%}",
+              f"-{dq['penalties']['rows rejected in validation']:g}"),
+         ], "lrr"), ""]
+    for f in rec["files"]:
+        if f["status"] != "checked":
+            L.append(f"- {f['file']}: {f['status']}")
+            continue
+        L += [f"**{f['file']}**: {f['reproduced']} of {f['cells']} figures reproduced", "",
+              md_table(["Column", "Reproduced", "Matched by"],
+                       [(col["column"], f"{col['reproduced']}/{col['cells']}", col["matched_by"] or "nothing matched")
+                        for col in f["columns"]], "lrl"), ""]
+    if rec["unreproduced_count"]:
+        L += [f"**Figures that could not be reproduced** ({rec['unreproduced_count']}"
+              + (f", first {max_rows} shown" if rec["unreproduced_count"] > max_rows else "") + "):", "",
+              md_table(["File", "Column", "Period", "Summary value", "Closest ledger value", "Ledger figure"],
+                       [(u["file"], u["column"], u["period"], fmt_money(u["summary_value"], sym, 2),
+                         fmt_money(u["ledger_value"], sym, 2) if u["ledger_value"] is not None else "-",
+                         u["closest_ledger_figure"]) for u in rec["unreproduced"][:max_rows]], "lllrrl"), ""]
+    elif rec["figures_checked"]:
+        L += ["Every summary figure was reproduced.", ""]
+    if rec["component_differences"]:
+        L += ["**Component differences:**", ""] + [
+            f"- {x['file']} {x['period']}: {x['total']} agrees, but not {', '.join(x['parts_not_reproduced'])}"
+            for x in rec["component_differences"][:max_rows]] + [""]
+    return L

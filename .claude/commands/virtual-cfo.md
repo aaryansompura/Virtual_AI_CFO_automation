@@ -4,7 +4,9 @@ argument-hint: "[optional settings, e.g. opening cash 250000, horizon 18, compan
 ---
 Run the Virtual CFO workflow on the financial files in `input/`. Settings from the user: `$ARGUMENTS`.
 
-1. Check `input/` contains at least one .csv/.tsv/.xlsx/.xls file. If not, tell the user what to upload and stop.
+1. Check `input/` contains at least one .csv/.tsv/.xlsx/.xls file and `input/company_profile.json` with
+   `currency`, `data_period` (start, end) and an opening balance (`opening_cash` or
+   `starting_capital.cash_balance_on_<period start>`). If any is missing, tell the user what to add and stop.
    If the user gave settings (company name, opening cash, horizon, currency symbol, date format), merge them
    into `input/company_profile.json` (keys: `company_name`, `opening_cash`, `forecast_horizon`,
    `currency_symbol`, `date_format`) so every stage picks them up. Keep any keys already in the file.

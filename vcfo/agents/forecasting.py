@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ..classification import OPEX, REVENUE
+from ..classification import OPERATING_REVENUE, OPEX
 from ..forecasting_models import Z80, forecast_series
 from ..utils import fmt_money, fmt_pct, r2, safe_div, write_json
 from .base import Agent, Check, PipelineContext
@@ -28,7 +28,7 @@ class FinancialForecastingAgent(Agent):
         h = cfg.forecast_horizon
         if len(full) == 0:
             full = ctx.months
-        rev_hist = tx[tx["flow"] == REVENUE].groupby("month")["amount"].sum().reindex(full, fill_value=0.0)
+        rev_hist = tx[tx["flow"] == OPERATING_REVENUE].groupby("month")["amount"].sum().reindex(full, fill_value=0.0)
         exp_hist = (-tx[tx["flow"] == OPEX].groupby("month")["amount"].sum()).reindex(full, fill_value=0.0)
         start_month = full[0].month
 
@@ -57,8 +57,8 @@ class FinancialForecastingAgent(Agent):
                             "upper_80": r2(rf["upper80"][i])},
                 "expenses": {"forecast": r2(ef["forecast"][i]), "lower_80": r2(ef["lower80"][i]),
                              "upper_80": r2(ef["upper80"][i])},
-                "net_profit": r2(profit[i]),
-                "net_margin": r2(safe_div(profit[i], rf["forecast"][i]), 4),
+                "operating_profit": r2(profit[i]),
+                "operating_margin": r2(safe_div(profit[i], rf["forecast"][i]), 4),
                 "operating_cash_flow": r2(profit[i]),
                 "cash_balance": {"base": r2(cash_path[i]), "downside": r2(down_cash[i]), "upside": r2(up_cash[i]),
                                  "p10": r2(mc["cash_p10"][i]), "p50": r2(mc["cash_p50"][i]),
@@ -75,7 +75,7 @@ class FinancialForecastingAgent(Agent):
                            ("upside", up_profit, up_cash)]:
             scenarios[name] = {"total_revenue": r2(float((rf["forecast"] if name == "base" else
                                                           rf["lower80"] if name == "downside" else rf["upper80"]).sum())),
-                               "total_net_profit": r2(float(p.sum())), "ending_cash": r2(float(c[-1])),
+                               "total_operating_profit": r2(float(p.sum())), "ending_cash": r2(float(c[-1])),
                                "cash_negative_month": first(c < 0), "breakeven_month": first(p >= 0)}
 
         hist_rev_avg = float(rev_hist[-3:].mean()) if len(rev_hist) else 0.0
@@ -114,7 +114,7 @@ class FinancialForecastingAgent(Agent):
             "summary": {
                 "revenue_next_12m": r2(float(rf["forecast"][:12].sum())),
                 "expenses_next_12m": r2(float(ef["forecast"][:12].sum())),
-                "net_profit_next_12m": r2(float(profit[:12].sum())),
+                "operating_profit_next_12m": r2(float(profit[:12].sum())),
                 "avg_monthly_revenue_growth": r2(safe_div(rf["forecast"][-1] - rf["forecast"][0],
                                                           abs(rf["forecast"][0]) * max(h - 1, 1)), 4),
                 "revenue_run_rate_change": r2(safe_div(fc_rev_avg - hist_rev_avg, abs(hist_rev_avg)), 4),
@@ -195,9 +195,9 @@ class FinancialForecastingAgent(Agent):
                           "metric": {"month": scen["downside"]["cash_negative_month"]},
                           "explanation": "If revenue lands at the low end and costs at the high end of the 80% "
                                          "range, cash runs out within the horizon."})
-        if scen["base"]["breakeven_month"] is None and scen["base"]["total_net_profit"] < 0:
+        if scen["base"]["breakeven_month"] is None and scen["base"]["total_operating_profit"] < 0:
             risks.append({"risk": "No path to profitability in horizon", "severity": "high",
-                          "metric": {"forecast_net_profit": scen["base"]["total_net_profit"]},
+                          "metric": {"forecast_operating_profit": scen["base"]["total_operating_profit"]},
                           "explanation": "The base forecast never reaches a profitable month; the business "
                                          "depends on new financing or cost changes."})
         rev_growth = safe_div(rf["forecast"][-1] - rf["forecast"][0], abs(rf["forecast"][0]))
@@ -227,7 +227,7 @@ class FinancialForecastingAgent(Agent):
     def verify(self, d: dict, ctx: PipelineContext) -> list[Check]:
         mf = d["monthly_forecast"]
         h = ctx.config.forecast_horizon
-        profit_ok = all(abs(m["revenue"]["forecast"] - m["expenses"]["forecast"] - m["net_profit"]) < 0.05 for m in mf)
+        profit_ok = all(abs(m["revenue"]["forecast"] - m["expenses"]["forecast"] - m["operating_profit"]) < 0.05 for m in mf)
         bounds_ok = all(m["revenue"]["lower_80"] <= m["revenue"]["forecast"] + 0.01 <= m["revenue"]["upper_80"] + 0.02
                         and m["expenses"]["lower_80"] <= m["expenses"]["forecast"] + 0.01 <= m["expenses"]["upper_80"] + 0.02
                         for m in mf)
@@ -239,7 +239,7 @@ class FinancialForecastingAgent(Agent):
         probs = [m["probability_cash_negative"] for m in mf]
         return [
             self.check_true("forecast covers the full horizon", len(mf) == h, f"{len(mf)} of {h} months"),
-            self.check_true("net profit = revenue - expenses each month", profit_ok),
+            self.check_true("operating profit = operating revenue - operating expenses each month", profit_ok),
             self.check_true("forecast lies inside its 80% interval", bounds_ok),
             self.check_true("cash path = starting cash + cumulative cash flow", cash_ok),
             self.check_true("cash-out probability is monotonic and within [0,1]",

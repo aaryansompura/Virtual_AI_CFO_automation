@@ -11,6 +11,7 @@ from typing import Any
 import pandas as pd
 
 from ..config import Config
+from ..utils import fmt_number
 from ..validation import ValidationReport
 
 
@@ -35,6 +36,7 @@ class PipelineContext:
     validation: ValidationReport
     results: dict[str, dict[str, Any]] = field(default_factory=dict)
     checks: list[Check] = field(default_factory=list)
+    documents: dict[str, Any] = field(default_factory=dict)   # invoices / bills analysis (vcfo/documents.py)
     outputs: dict[str, str] = field(default_factory=dict)   # artefact name -> path
 
     @property
@@ -102,7 +104,7 @@ class Agent(ABC):
     # -- check helpers ---------------------------------------------------------------------------
     def check_close(self, name: str, a: float, b: float, tol: float = 0.01, critical: bool = True) -> Check:
         ok = a is not None and b is not None and abs(float(a) - float(b)) <= tol * max(1.0, abs(float(b)) * 1e-6)
-        return Check(self.key, name, bool(ok), f"{a:,.2f} vs {b:,.2f}" if ok or (a is not None and b is not None)
+        return Check(self.key, name, bool(ok), f"{fmt_number(a, 2)} vs {fmt_number(b, 2)}" if ok or (a is not None and b is not None)
                      else "missing value", critical)
 
     def check_finite(self, name: str, values: dict[str, Any], critical: bool = True) -> Check:

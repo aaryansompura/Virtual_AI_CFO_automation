@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from vcfo.config import Config  # noqa: E402
+from vcfo.config import Config, SettingsError  # noqa: E402
 from vcfo.orchestrator import (STAGES, DataValidationError, HandoffValidationError, LoaderError,  # noqa: E402
                                run_pipeline, setup_logging)
 
@@ -31,6 +31,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--currency-symbol", dest="currency_symbol", help="e.g. $, EUR , GBP , Rs ")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):   # currency symbols such as ₹ on a cp1252 console or pipe
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
     output = Path(args.output)
     log = setup_logging(output, args.verbose)
@@ -45,6 +48,9 @@ def main(argv: list[str] | None = None) -> int:
     except HandoffValidationError as exc:
         log.error("Pipeline stopped - %s", exc)
         return 3
+    except SettingsError as exc:
+        log.error("Settings problem: %s", exc)
+        return 4
     except ValueError as exc:
         log.error("Configuration problem: %s", exc)
         return 4

@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from ..classification import OPEX, REVENUE
+from ..classification import OPEX
 from ..utils import fmt_money, fmt_months, fmt_pct, from_json_number, md_table, month_label, r2, safe_div
 from .base import Agent, Check, PipelineContext
 
@@ -20,6 +20,7 @@ SAAS_SAVINGS_ASSUMPTION = 0.15      # share of recurring software spend typicall
 CLOUD_SAVINGS_ASSUMPTION = 0.20     # rightsizing / reserved capacity on cloud spend
 OVERSPEND_CLOSE_ASSUMPTION = 0.50   # share of the gap to benchmark assumed closable in 1-2 quarters
 MATERIALITY = 0.01                  # ignore gaps smaller than 1% of monthly operating expenses
+BENCHMARK_BASES = {"benchmark", "assumed rate"}   # estimates that rest on assumed benchmarks / rates
 
 
 def _vendor(desc: str) -> str:
@@ -79,7 +80,7 @@ class FinancialStrategyAgent(Agent):
                     opportunities.append({
                         "title": f"Bring {c['category']} closer to benchmark",
                         "category": c["std_category"], "monthly_savings": r2(excess * OVERSPEND_CLOSE_ASSUMPTION),
-                        "recurring": True,
+                        "recurring": True, "estimate_basis": "benchmark",
                         "basis": f"{OVERSPEND_CLOSE_ASSUMPTION:.0%} of the {fmt_money(excess, s)}/month gap to the "
                                  f"{fmt_pct(bench, 0)}-of-revenue reference (assumption)."})
             ch = c["recent_change"]
@@ -115,7 +116,7 @@ class FinancialStrategyAgent(Agent):
                 opportunities.append({
                     "title": f"Audit {n_saas} recurring software subscriptions",
                     "category": "Software & SaaS", "monthly_savings": r2(saas_monthly * SAAS_SAVINGS_ASSUMPTION),
-                    "recurring": True,
+                    "recurring": True, "estimate_basis": "assumed rate",
                     "basis": f"{fmt_money(saas_monthly, s)}/month of recurring SaaS; assumes "
                              f"{SAAS_SAVINGS_ASSUMPTION:.0%} is unused seats or overlapping tools (assumption)."})
             cloud_cat = next((c for c in fs["expense_categories"] if c["std_category"] == "Cloud & Hosting"), None)
@@ -123,20 +124,25 @@ class FinancialStrategyAgent(Agent):
                 opportunities.append({
                     "title": "Rightsize cloud infrastructure",
                     "category": "Cloud & Hosting", "monthly_savings": r2(cloud_monthly * CLOUD_SAVINGS_ASSUMPTION),
-                    "recurring": True,
+                    "recurring": True, "estimate_basis": "assumed rate",
                     "basis": f"Cloud spend grew {fmt_pct(cloud_cat['recent_change'], 0, True)} vs revenue "
                              f"{fmt_pct(rev_change, 0, True)}; assumes {CLOUD_SAVINGS_ASSUMPTION:.0%} saving from "
                              "reserved capacity, rightsizing and idle-resource clean-up (assumption)."})
 
-        # ---- 3. one-off recoveries from anomalies
-        dups = [a for a in fs["anomalies"] if "duplicate" in a["reason"] and a["amount"] < 0]
-        if dups:
-            amt = -sum(a["amount"] for a in dups)
-            opportunities.append({"title": f"Recover {len(dups)} possible duplicate payment(s)",
+        # ---- 3. one-off recoveries from duplicate payments, net of refunds already received
+        dups = [a for a in fs["anomalies"] if a.get("duplicate") and a["amount"] < 0]
+        open_dups = [a for a in dups if not a["duplicate"].get("refunded")]
+        refunded = [a for a in dups if a["duplicate"].get("refunded")]
+        if open_dups:
+            amt = -sum(a["amount"] for a in open_dups)
+            note = (f" {len(refunded)} other duplicate(s) ({fmt_money(-sum(a['amount'] for a in refunded), s)}) "
+                    "were already refunded and are not counted." if refunded else "")
+            opportunities.append({"title": f"Recover {len(open_dups)} possible duplicate payment(s)",
                                   "category": "Various", "monthly_savings": 0.0, "one_off_recovery": r2(amt),
-                                  "recurring": False,
-                                  "basis": "Identical date/amount/description rows; confirm with the vendor and "
-                                           "request refunds."})
+                                  "recurring": False, "estimate_basis": "measured",
+                                  "refunded_duplicates": len(refunded),
+                                  "basis": "Identical date/amount/description rows with no matching refund later "
+                                           "in the ledger; confirm with the payee and request refunds." + note})
         opportunities.sort(key=lambda o: -((o.get("monthly_savings") or 0) * 12 + (o.get("one_off_recovery") or 0)))
         # one recurring saving per category, so overlapping ideas (e.g. benchmark gap + rightsizing on the same
         # cloud bill) are not double-counted; the larger estimate is kept
@@ -173,7 +179,7 @@ class FinancialStrategyAgent(Agent):
     def _health(self, cf, fc, fs) -> dict:
         runway = from_json_number(cf["burn"]["runway_months"])
         p_neg = fc["summary"]["probability_cash_negative_within_horizon"] or 0
-        margin = fs["totals"]["net_margin"]
+        margin = fs["totals"]["cash"]["operating_margin"]     # health uses the cash view: survival needs cash
         reasons = []
         status = "Healthy"
         if cf["current_cash"] < 0 or (runway is not None and runway < 6) or p_neg > 0.5:
@@ -182,10 +188,10 @@ class FinancialStrategyAgent(Agent):
             status = "Watch"
         reasons.append(f"runway {fmt_months(runway)}")
         reasons.append(f"{p_neg:.0%} modelled chance of running out of cash within the forecast horizon")
-        reasons.append(f"net margin {fmt_pct(margin)}")
+        reasons.append(f"operating margin {fmt_pct(margin)} on a cash basis")
         return {"status": status, "reasons": reasons,
                 "rule": "Critical: negative cash, runway < 6 months or cash-out probability > 50%. Watch: runway < 12 "
-                        "months, cash-out probability > 20% or loss-making. Otherwise Healthy."}
+                        "months, cash-out probability > 20% or loss-making on a cash basis. Otherwise Healthy."}
 
     def _risks(self, ctx, fs, cf, fc) -> list[dict]:
         risks = []
@@ -203,10 +209,23 @@ class FinancialStrategyAgent(Agent):
                           "detail": f"Largest customer '{top['name']}' is {fmt_pct(cu['top_share'])} of revenue; "
                                     f"losing it would remove about "
                                     f"{fmt_money(top['total'] / max(fs['period']['months'], 1), ctx.sym)}/month."})
-        if fs["totals"]["net_margin"] is not None and fs["totals"]["net_margin"] < 0:
-            risks.append({"risk": "Operating losses", "severity": "high" if fs["totals"]["net_margin"] < -0.25 else "medium",
+        cm = fs["totals"]["cash"]["operating_margin"]
+        if cm is not None and cm < 0:
+            other = (f" ({fmt_pct(fs['totals']['operating_margin'])} on the reporting basis: "
+                     f"{fs['totals']['basis_label']})" if fs["totals"]["basis"] != "cash" else "")
+            risks.append({"risk": "Operating losses", "severity": "high" if cm < -0.25 else "medium",
                           "source": "Financial Data Analyst",
-                          "detail": f"Net margin over the period is {fmt_pct(fs['totals']['net_margin'])}."})
+                          "detail": f"Operating margin over the period is {fmt_pct(cm)} on a cash basis{other}."})
+        rc = fs.get("receivables")
+        if rc and rc.get("risk"):
+            risks.append({"risk": "Overdue receivables", "severity": rc["risk"]["severity"],
+                          "source": "Financial Data Analyst",
+                          "detail": f"{fmt_money(rc['overdue_total'], ctx.sym)} of invoices are overdue = "
+                                    f"{fmt_pct(rc['overdue_share_of_monthly_revenue'])} of monthly operating revenue "
+                                    f"(threshold {fmt_pct(rc['overdue_risk_threshold'], 0)}); "
+                                    f"{len(rc['stopped_paying'])} customer(s) have stopped paying"
+                                    + (f" ({', '.join(r['party'] for r in rc['stopped_paying'][:3])})"
+                                       if rc["stopped_paying"] else "") + "."})
         if fs["anomalies"]:
             risks.append({"risk": "Unusual transactions", "severity": "low", "source": "Financial Data Analyst",
                           "detail": f"{len(fs['anomalies'])} flagged transaction(s) need review for errors, "
@@ -231,13 +250,13 @@ class FinancialStrategyAgent(Agent):
                                   f"the longer-run pace ({fmt_pct(rv['cmgr'], 1, True)}/month compounded); review "
                                   "pipeline, pricing and churn."})
         m = cf["metrics"]
-        if m["operating_cf_volatility_cv"] and m["operating_cf_volatility_cv"] > 0.5:
+        if (m.get("operating_cf_volatility") or {}).get("volatile"):
             out.append({"area": "Cash predictability",
                         "detail": "Operating cash flow is volatile; move customers to monthly/annual prepaid billing "
                                   "and align large vendor payments with collection cycles."})
-        if ctx.validation.classification_methods.get("sign-fallback", 0):
+        if ctx.validation.classification_methods.get("direction-fallback", 0):
             out.append({"area": "Bookkeeping",
-                        "detail": f"{ctx.validation.classification_methods['sign-fallback']} transactions had no "
+                        "detail": f"{ctx.validation.classification_methods['direction-fallback']} transactions had no "
                                   "recognisable category; a consistent chart of accounts would sharpen this analysis."})
         if cf["opening_cash_basis"].startswith("ASSUMED"):
             out.append({"area": "Cash visibility",
@@ -278,7 +297,8 @@ class FinancialStrategyAgent(Agent):
                          "rationale": o["basis"],
                          "impact": (f"~{fmt_money(o['monthly_savings'], s)}/month ({fmt_money(annual, s)}/year)"
                                     if o["recurring"] else f"~{fmt_money(o.get('one_off_recovery'), s)} one-off"),
-                         "timeframe": "30-60 days"})
+                         "timeframe": "30-60 days",
+                         "benchmark_based": o.get("estimate_basis") in BENCHMARK_BASES})
         covered = {o["category"] for o in opps[:4]} | {o["std_category"] for o in opps[:4] if o.get("std_category")}
         for ov in [o for o in overspending if o["type"] == "accelerating spend"
                    and o["category"] not in covered and o.get("std_category") not in covered][:2]:
@@ -295,7 +315,8 @@ class FinancialStrategyAgent(Agent):
                          "action": "Pause non-critical hires and tie each new role to a revenue or efficiency "
                                    "milestone; review contractor vs employee mix.",
                          "rationale": payroll["explanation"],
-                         "impact": "Slows burn growth; payroll is the largest cost", "timeframe": "Immediately"})
+                         "impact": "Slows burn growth; payroll is the largest cost", "timeframe": "Immediately",
+                         "benchmark_based": True})
         conc = next((r for r in risks if r["risk"] == "Revenue concentration"), None)
         if conc:
             recs.append({"priority": "high" if conc["severity"] == "high" else "medium",
@@ -304,15 +325,39 @@ class FinancialStrategyAgent(Agent):
                                    "single customer exceeds 20% of revenue.",
                          "rationale": conc["detail"], "impact": "Lower revenue risk", "timeframe": "2-3 quarters"})
         be = fc["summary"]["breakeven_month_base"]
-        if fs["totals"]["net_profit"] < 0:
-            gap = -np.mean([m["net_profit"] for m in fs["monthly"] if not m["partial"]][-3:])
+        # break-even uses the cash view: survival depends on cash, not on invoices issued
+        recent_cash = [m["operating_profit_cash"] for m in fs["monthly"] if not m["partial"]][-3:]
+        if fs["totals"]["cash"]["operating_profit"] < 0 or (recent_cash and np.mean(recent_cash) < 0):
+            gap = max(0.0, -float(np.mean(recent_cash))) if recent_cash else 0.0
             recs.append({"priority": "high", "title": "Set a break-even plan",
-                         "action": f"Close a monthly gap of about {fmt_money(gap, s)} through a mix of price increases, "
-                                   "upsell and the savings above.",
-                         "rationale": f"Last-3-month average loss is {fmt_money(gap, s)}/month; base forecast "
+                         "action": f"Close a monthly cash gap of about {fmt_money(gap, s)} through a mix of price "
+                                   "increases, upsell, faster collection of overdue invoices and the savings above.",
+                         "rationale": f"Last-3-month average operating cash loss is {fmt_money(gap, s)}/month "
+                                      "(cash basis); base forecast "
                                       + (f"reaches break-even in {month_label(be)}." if be else
                                          "does not reach break-even within the horizon."),
                          "impact": "Path to self-sufficiency", "timeframe": "6-12 months"})
+        rc = fs.get("receivables")
+        if rc and rc.get("risk"):
+            recs.append({"priority": "high" if rc["risk"]["severity"] == "high" else "medium",
+                         "title": "Collect overdue invoices",
+                         "action": "Chase the top overdue customers this week, pause service for accounts that have "
+                                   "stopped paying, and move new customers to auto-debit or advance billing.",
+                         "rationale": f"{fmt_money(rc['overdue_total'], s)} is overdue "
+                                      f"({fmt_pct(rc['overdue_share_of_monthly_revenue'])} of monthly revenue); "
+                                      f"{len(rc['stopped_paying'])} customer(s) have stopped paying; average "
+                                      f"{rc['collection']['average_days_to_collect']} days to collect.",
+                         "impact": f"Up to {fmt_money(rc['overdue_total'], s)} cash", "timeframe": "30 days"})
+        # recommendations whose impact rests on assumed benchmarks or assumed saving rates are capped at MEDIUM
+        for r in recs:
+            r.setdefault("benchmark_based", False)
+            if r["benchmark_based"]:
+                if PRIORITY_ORDER[r["priority"]] < PRIORITY_ORDER["medium"]:
+                    r["priority_before_cap"] = r["priority"]
+                    r["priority"] = "medium"
+                r["title"] += " (benchmark-based)"
+                r["rationale"] += (" Impact estimated from an assumed benchmark or saving rate, not measured from "
+                                   "this company's data; validate before acting.")
         if net_burn == 0 and cf["current_cash"] > 0:
             recs.append({"priority": "medium", "title": "Deploy surplus cash deliberately",
                          "action": "Keep the safety buffer in a high-yield account and invest the surplus in the "
@@ -330,7 +375,10 @@ class FinancialStrategyAgent(Agent):
                      "rationale": "Forecast confidence is " + fc["methodology"]["confidence"]["level"] + "; more "
                                   "history and regular tracking improve it.",
                      "impact": "Decision quality", "timeframe": "Ongoing"})
-        recs.sort(key=lambda r: PRIORITY_ORDER[r["priority"]])
+        # within a priority, recommendations measured from the data come before benchmark-based ones
+        for r in recs:
+            r.setdefault("benchmark_based", False)
+        recs.sort(key=lambda r: (PRIORITY_ORDER[r["priority"]], r["benchmark_based"]))
         for i, r in enumerate(recs, 1):
             r["rank"] = i
         return recs
@@ -346,6 +394,10 @@ class FinancialStrategyAgent(Agent):
                             all(r.get("rationale") for r in d["recommendations"])),
             self.check_true("savings estimates are non-negative",
                             all((o["monthly_savings"] or 0) >= 0 for o in d["cost_opportunities"])),
+            self.check_true("benchmark-based recommendations are at most MEDIUM and labelled",
+                            all(PRIORITY_ORDER[r["priority"]] >= PRIORITY_ORDER["medium"]
+                                and "(benchmark-based)" in r["title"]
+                                for r in d["recommendations"] if r.get("benchmark_based"))),
         ]
 
     def render(self, d: dict, ctx: PipelineContext) -> str:

@@ -34,12 +34,74 @@ def r2(x: float | None, nd: int = 2) -> float | None:
     return round(float(x), nd)
 
 
-def fmt_money(x: float | None, symbol: str = "$", decimals: int = 0) -> str:
+# Digit grouping for money, set once per run from the settings file (Config.number_format):
+#   "western": 88,096,554   short forms K / M / B
+#   "indian":  8,80,96,554  short forms L (lakh, 1e5) / Cr (crore, 1e7)
+NUMBER_FORMATS = ("western", "indian")
+_number_format = "western"
+
+
+def set_number_format(style: str) -> None:
+    global _number_format
+    if style not in NUMBER_FORMATS:
+        raise ValueError(f"number_format must be one of {', '.join(NUMBER_FORMATS)}")
+    _number_format = style
+
+
+def get_number_format() -> str:
+    return _number_format
+
+
+def group_digits(digits: str, style: str | None = None) -> str:
+    """'88096554' -> '88,096,554' (western) or '8,80,96,554' (indian: last 3 digits, then pairs)."""
+    style = style or _number_format
+    if style == "indian" and len(digits) > 3:
+        head, tail = digits[:-3], digits[-3:]
+        pairs = []
+        while len(head) > 2:
+            pairs.insert(0, head[-2:])
+            head = head[:-2]
+        return ",".join([head, *pairs, tail])
+    return f"{int(digits):,}" if digits else digits
+
+
+def fmt_number(x: float | None, decimals: int = 0, style: str | None = None) -> str:
+    """Plain grouped number, no symbol: 1234567.5 -> '12,34,567.50' (indian, decimals=2)."""
     if is_missing(x):
         return "n/a"
     x = float(x)
-    body = f"{abs(x):,.{decimals}f}"
+    whole, _, frac = f"{abs(x):.{decimals}f}".partition(".")
+    body = group_digits(whole, style) + (f".{frac}" if frac else "")
+    return f"-{body}" if x < 0 and round(abs(x), decimals) != 0 else body
+
+
+def fmt_money(x: float | None, symbol: str = "$", decimals: int = 0, style: str | None = None) -> str:
+    if is_missing(x):
+        return "n/a"
+    x = float(x)
+    body = fmt_number(abs(x), decimals, style)
     return f"-{symbol}{body}" if x < 0 and round(abs(x), decimals) != 0 else f"{symbol}{body}"
+
+
+def fmt_money_short(x: float | None, symbol: str = "$", style: str | None = None) -> str:
+    """Compact amount for headlines: indian '₹8.81 Cr', '₹17.4 L'; western '$8.81M', '$17.4K'.
+    Amounts below one lakh (indian) or one thousand (western) are shown in full."""
+    if is_missing(x):
+        return "n/a"
+    style = style or _number_format
+    x = float(x)
+    a = abs(x)
+    if style == "indian":
+        units = [(1e7, " Cr", 2), (1e5, " L", 1)]
+    else:
+        units = [(1e9, "B", 2), (1e6, "M", 2), (1e3, "K", 1)]
+    for size, suffix, nd in units:
+        if round(a / size, nd) >= 1:
+            body = f"{a / size:.{nd}f}{suffix}"
+            break
+    else:
+        return fmt_money(x, symbol, 0, style)
+    return f"-{symbol}{body}" if x < 0 else f"{symbol}{body}"
 
 
 def fmt_pct(x: float | None, decimals: int = 1, signed: bool = False) -> str:

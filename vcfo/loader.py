@@ -28,9 +28,16 @@ ALIASES: dict[str, list[str]] = {
     "date": ["date", "transactiondate", "txndate", "transdate", "postingdate", "posteddate", "postdate",
              "valuedate", "bookingdate", "invoicedate", "paymentdate", "month", "period", "datetime", "day"],
     "description": ["description", "memo", "narration", "narrative", "details", "particulars",
-                    "transactiondescription", "transactiondetails", "note", "notes", "reference", "item"],
+                    "transactiondescription", "transactiondetails", "note", "notes", "item"],
     "category": ["category", "account", "accountname", "glaccount", "ledger", "ledgeraccount", "class",
-                 "expensecategory", "expensetype", "costcenter", "subcategory", "lineitem"],
+                 "expensecategory", "expensetype", "costcenter", "lineitem"],
+    "sub_category": ["subcategory", "subcat", "subaccount", "subclass", "detailtype", "subhead", "subledger"],
+    "account_code": ["accountcode", "glcode", "accountno", "accountnumber", "glaccountcode", "nominalcode",
+                     "acctcode", "coacode", "ledgercode"],
+    "reference_id": ["referenceid", "reference", "ref", "refno", "referenceno", "referencenumber", "invoiceid",
+                     "invoiceno", "invoicenumber", "billid", "billno", "documentid", "docid", "documentno"],
+    "payment_method": ["paymentmethod", "paymentmode", "method", "mode", "channel", "paymentchannel",
+                       "salechannel", "saleschannel"],
     "counterparty": ["vendor", "payee", "merchant", "customer", "client", "counterparty", "supplier",
                      "name", "payer", "company"],
     "amount": ["amount", "value", "transactionamount", "netamount", "amt", "sum", "total", "amountusd",
@@ -51,7 +58,8 @@ OUT_TYPES = {"debit", "dr", "d", "expense", "expenses", "withdrawal", "payment",
 IN_TYPES = {"credit", "cr", "c", "income", "revenue", "deposit", "in", "inflow", "sale", "sales", "receipt",
             "received", "refund", "incoming", "payout"}
 
-TRANSACTION_COLUMNS = ["date", "description", "category_raw", "counterparty", "amount", "balance",
+TRANSACTION_COLUMNS = ["date", "description", "category_raw", "sub_category", "account_code", "counterparty",
+                       "reference_id", "payment_method", "amount", "balance",
                        "source", "source_row", "granularity", "sign_mode"]
 
 
@@ -72,6 +80,7 @@ class LoadResult:
     issues: list[LoadIssue] = field(default_factory=list)
     files_read: list[str] = field(default_factory=list)
     layouts: dict[str, str] = field(default_factory=dict)
+    files_excluded: dict[str, str] = field(default_factory=dict)   # file -> reason (from data roles)
 
 
 # --------------------------------------------------------------------------- parsing primitives
@@ -326,7 +335,11 @@ def build_ledger(grid: pd.DataFrame, header_row: int, label: str, issues: list[L
         "date_raw": col("date"),
         "description": desc,
         "category_raw": col("category").fillna("").astype(str).str.strip(),
+        "sub_category": col("sub_category").fillna("").astype(str).str.strip(),
+        "account_code": col("account_code").fillna("").astype(str).str.strip(),
         "counterparty": cparty,
+        "reference_id": col("reference_id").fillna("").astype(str).str.strip(),
+        "payment_method": col("payment_method").fillna("").astype(str).str.strip(),
         "amount": amount.astype(float),
         "balance": col("balance").map(parse_amount) if "balance" in cmap else np.nan,
         "source": label,
@@ -364,7 +377,7 @@ def build_wide(grid: pd.DataFrame, header_row: int, cmap: dict[str, int], label:
             if pd.isna(v) or v == 0:
                 continue
             records.append({"date_raw": body.iloc[i, date_idx], "description": name, "category_raw": name,
-                            "counterparty": "", "amount": float(v) if revenue else -abs(float(v)),
+                            "sub_category": "", "account_code": "", "counterparty": "", "reference_id": "", "payment_method": "", "amount": float(v) if revenue else -abs(float(v)),
                             "balance": np.nan, "source": label, "source_row": i + header_row + 2,
                             "granularity": "monthly", "sign_mode": "statement"})
     if not used_cols:
@@ -405,7 +418,7 @@ def build_transposed(grid: pd.DataFrame, header_row: int, label: str, issues: li
             if v == 0:
                 continue
             records.append({"date_raw": month_cols[j], "description": name, "category_raw": name,
-                            "counterparty": "", "amount": float(v) if is_rev else -abs(float(v)),
+                            "sub_category": "", "account_code": "", "counterparty": "", "reference_id": "", "payment_method": "", "amount": float(v) if is_rev else -abs(float(v)),
                             "balance": np.nan, "source": label, "source_row": i + 1, "granularity": "monthly", "sign_mode": "statement"})
     if not used:
         raise LoaderError(f"{label}: month columns found but no numeric line items")
@@ -417,13 +430,31 @@ def build_transposed(grid: pd.DataFrame, header_row: int, label: str, issues: li
 
 # --------------------------------------------------------------------------- entry point
 
-def load_input(input_dir: Path) -> LoadResult:
+def load_input(input_dir: Path, roles: dict | None = None) -> LoadResult:
+    """Read every financial file into transaction frames.
+
+    roles: the file_roles document from vcfo.data_roles. When given, only the files it selects are read,
+    so summaries of money that is already in a ledger (and second ledgers of the same money) are not
+    added on top of it. Without it every file is read, as before."""
     result = LoadResult()
     files = discover_files(input_dir)
     if not files:
         raise LoaderError(f"No financial files found in '{input_dir}'. Supported: "
                           + ", ".join(sorted(DATA_EXTENSIONS)))
+    selection = None
+    if roles is not None:
+        from .data_roles import select_money_sources
+        selection = select_money_sources(roles)
+        for msg in selection["warnings"]:
+            result.issues.append(LoadIssue("warning", "file roles", msg))
     for path in files:
+        if selection is not None:
+            labels = [path.name] + [n for n in selection["excluded"] if n.startswith(path.name + "[")]
+            reason = next((selection["excluded"][n] for n in labels if n in selection["excluded"]), None)
+            if reason and not any(n in selection["use"] for n in labels):
+                result.files_excluded[path.name] = reason
+                result.issues.append(LoadIssue("info", path.name, f"Not added to the money table: {reason}."))
+                continue
         try:
             grids = read_grids(path)
         except LoaderError as exc:
@@ -433,6 +464,11 @@ def load_input(input_dir: Path) -> LoadResult:
             result.issues.append(LoadIssue("warning", path.name, "File is empty - skipped."))
             continue
         for label, grid in grids:
+            if selection is not None and label in selection["excluded"]:
+                result.files_excluded[label] = selection["excluded"][label]
+                result.issues.append(LoadIssue("info", label,
+                                               f"Not added to the money table: {selection['excluded'][label]}."))
+                continue
             try:
                 hdr = find_header_row(grid)
                 if hdr is not None:
