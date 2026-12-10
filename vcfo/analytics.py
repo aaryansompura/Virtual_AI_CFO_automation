@@ -1,0 +1,76 @@
+"""Reusable statistical helpers (all arithmetic happens here, in numpy/pandas)."""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from .utils import r2, safe_div
+
+
+def trend_stats(series: pd.Series) -> dict:
+    """Describe the trend of a monthly series.
+
+    slope_per_month  ordinary least squares slope (currency per month)
+    r_squared        share of variance explained by the straight line (0-1)
+    cmgr             compound monthly growth rate between the average of the first k and last k months
+    recent_change    last-3-month average vs the 3 months before it
+    """
+    y = np.asarray(series, dtype=float)
+    n = len(y)
+    out = {"months": n, "mean": r2(y.mean()) if n else None, "slope_per_month": None, "r_squared": None,
+           "cmgr": None, "recent_change": None, "direction": "insufficient data"}
+    if n < 2:
+        return out
+    x = np.arange(n)
+    slope, intercept = np.polyfit(x, y, 1)
+    fitted = intercept + slope * x
+    ss_res = float(((y - fitted) ** 2).sum())
+    ss_tot = float(((y - y.mean()) ** 2).sum())
+    out["slope_per_month"] = r2(slope)
+    out["r_squared"] = r2(1 - ss_res / ss_tot, 3) if ss_tot > 0 else None
+    k = min(3, max(1, n // 2))
+    first, last = y[:k].mean(), y[-k:].mean()
+    periods = n - k
+    if first > 0 and last > 0 and periods > 0:
+        out["cmgr"] = r2((last / first) ** (1 / periods) - 1, 4)
+    if n >= 6:
+        out["recent_change"] = r2(safe_div(y[-3:].mean() - y[-6:-3].mean(), abs(y[-6:-3].mean())), 4)
+    rel = safe_div(slope, abs(y.mean())) or 0.0
+    out["direction"] = "increasing" if rel > 0.01 else "decreasing" if rel < -0.01 else "flat"
+    out["slope_relative_to_mean"] = r2(rel, 4)
+    return out
+
+
+def robust_z(values: np.ndarray) -> np.ndarray:
+    """Modified z-score (Iglewicz & Hoaglin): 0.6745 * (x - median) / MAD. Robust to the outliers it hunts."""
+    v = np.asarray(values, dtype=float)
+    med = np.median(v)
+    mad = np.median(np.abs(v - med))
+    if mad > 0:
+        return 0.6745 * (v - med) / mad
+    mean_ad = np.mean(np.abs(v - med))
+    if mean_ad > 0:
+        return (v - med) / (1.253314 * mean_ad)
+    return np.zeros_like(v)
+
+
+def coefficient_of_variation(series: pd.Series) -> float | None:
+    y = np.asarray(series, dtype=float)
+    if len(y) < 2 or y.mean() == 0:
+        return None
+    return float(y.std(ddof=1) / abs(y.mean()))
+
+
+def herfindahl(shares: pd.Series) -> float:
+    """Herfindahl-Hirschman index of concentration on 0-1 scale (1 = single source)."""
+    s = np.asarray(shares, dtype=float)
+    return float((s ** 2).sum())
+
+
+def last_vs_prior(series: pd.Series, window: int = 3) -> tuple[float | None, float | None, float | None]:
+    """(recent average, prior average, relative change) for the last `window` months vs the window before."""
+    y = np.asarray(series, dtype=float)
+    if len(y) < 2 * window:
+        return (float(y[-window:].mean()) if len(y) else None, None, None)
+    recent, prior = y[-window:].mean(), y[-2 * window:-window].mean()
+    return float(recent), float(prior), safe_div(recent - prior, abs(prior))

@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated pipeline output
+output/
+
+# Private financial data: keep only the README in input/
+input/*
+!input/README.md
+
+# Local Claude settings
+.claude/settings.local.json
