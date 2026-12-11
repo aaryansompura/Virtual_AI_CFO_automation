@@ -54,6 +54,21 @@ def robust_z(values: np.ndarray) -> np.ndarray:
     return np.zeros_like(v)
 
 
+def robust_z_against(value: float, reference: np.ndarray, min_rel_spread: float = 0.0) -> float:
+    """Robust z-score of one value against a reference sample (e.g. the same payee's earlier amounts):
+    (value - median) / spread, where spread = the larger of the robust spread (1.4826 x MAD, or 1.2533 x mean
+    absolute deviation when the MAD is 0) and min_rel_spread x |median|. With min_rel_spread > 0 a flat or nearly
+    flat history cannot make a small change look extreme. Returns +/-inf only when the spread is still 0."""
+    ref = np.asarray(reference, dtype=float)
+    med = float(np.median(ref))
+    mad = float(np.median(np.abs(ref - med)))
+    spread = 1.482602 * mad if mad > 0 else 1.253314 * float(np.mean(np.abs(ref - med)))
+    spread = max(spread, min_rel_spread * abs(med))
+    if spread > 0:
+        return (value - med) / spread
+    return 0.0 if value == med else float(np.sign(value - med)) * float("inf")
+
+
 def coefficient_of_variation(series: pd.Series) -> float | None:
     y = np.asarray(series, dtype=float)
     if len(y) < 2 or y.mean() == 0:

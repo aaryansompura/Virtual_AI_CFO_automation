@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -18,6 +19,16 @@ def is_missing(x: Any) -> bool:
         return bool(isinstance(x, (float, np.floating)) and (math.isnan(x) or math.isinf(x)))
     except TypeError:
         return False
+
+
+def payer_name(desc: str, counterparty: str) -> str:
+    """Payer / payee name from the counterparty (or the description), without references, IDs and numbers."""
+    name = counterparty or desc or "Unknown"
+    name = re.sub(r"(inv(oice)?|ref|#|no\.?)\s*[\w-]*\d[\w-]*", " ", name, flags=re.I)
+    name = re.sub(r"\b[\w-]*\d[\w-]*\b", " ", name)
+    name = re.sub(r"[-_:|/]+", " ", name)
+    name = " ".join(name.split()).strip(" .,")
+    return name[:60] or "Unknown"
 
 
 def safe_div(a: float | None, b: float | None) -> float | None:

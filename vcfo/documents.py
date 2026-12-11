@@ -26,6 +26,7 @@ import pandas as pd
 from .classification import OPERATING_REVENUE, OPEX
 from .data_roles import discover_sources, load_source, parse_money_series
 from .loader import parse_dates
+from .utils import payer_name
 
 RECEIVABLE, PAYABLE = "receivable", "payable"
 AGEING_BUCKETS = ["Not yet due", "0-30", "31-60", "61-90", "90+"]   # days past due at the end of the period
@@ -124,8 +125,134 @@ def _months(start: pd.Timestamp, end: pd.Timestamp) -> pd.PeriodIndex:
     return pd.period_range(start.to_period("M"), end.to_period("M"), freq="M")
 
 
+def _paid_dates(d: pd.DataFrame, pay: pd.DataFrame) -> dict:
+    """doc_id -> date the linked ledger payments first covered the document in full."""
+    paid_on = {}
+    amounts = d.drop_duplicates("doc_id").set_index("doc_id")["amount"].to_dict()
+    for ref, g in pay[pay["reference_id"].isin(amounts)].sort_values("date").groupby("reference_id"):
+        amt = float(amounts[ref])
+        cum = g["settles"].cumsum()
+        hit = g.loc[cum >= amt - TOLERANCE, "date"]
+        if len(hit):
+            paid_on[ref] = hit.iloc[0]
+    return paid_on
+
+
+def _settled(d: pd.DataFrame, paid_on: dict) -> pd.DataFrame:
+    s = d[d["doc_id"].isin(paid_on)].copy()
+    s["paid_on"] = s["doc_id"].map(paid_on)
+    s["days_to_pay"] = (s["paid_on"] - s["doc_date"]).dt.days
+    s["days_late"] = (s["paid_on"] - s["due_date"]).dt.days
+    return s
+
+
+def _stopped_parties(d: pd.DataFrame, pay: pd.DataFrame, cutoff_excl: pd.Timestamp, days: int) -> set:
+    """Parties with overdue documents at the cutoff and no payment for `days` days (or, never paid, the oldest
+    document `days`+ days past due) - the same rule as the receivables analysis, at any cutoff."""
+    p = pay[pay["date"] < cutoff_excl]
+    issued = d[d["doc_date"] < cutoff_excl].set_index("doc_id")
+    out_amt = (issued["amount"] - p.groupby("reference_id")["settles"].sum().reindex(issued.index, fill_value=0.0))
+    today = (cutoff_excl - pd.Timedelta(days=1)).normalize()
+    overdue = issued[(out_amt > 0.005) & ((today - issued["due_date"]).dt.days > 0)]
+    party_of = d.set_index("doc_id")["party"]
+    last = p[p["settles"] > 0].assign(party=lambda x: x["reference_id"].map(party_of)).groupby("party")["date"].max()
+    stopped = set()
+    for party, g in overdue.groupby("party"):
+        lp = last.get(party)
+        if lp is None or pd.isna(lp):
+            if int((today - g["due_date"]).dt.days.max()) >= days:
+                stopped.add(party)
+        elif int((today - lp.normalize()).days) >= days:
+            stopped.add(party)
+    return stopped
+
+
+def receipt_schedule(d: pd.DataFrame, pay: pd.DataFrame, cutoff_excl: pd.Timestamp, stopped_paying_days: int = 60,
+                     max_lag: int = 6) -> dict[str, Any]:
+    """Expected cash from receivables, using only what was known before `cutoff_excl`.
+
+    Open documents: each is expected on its issue date + that customer's median days-to-pay (the median over all
+    customers when the customer has fewer than 2 paid documents); one already past that date is expected in the
+    first month after the cutoff. Customers who have stopped paying are left out (listed as at risk).
+    Lag profile, for documents not yet issued: of the amount issued in a month, the share collected 0, 1, ...
+    max_lag-1 months later, from documents issued 6-18 months before the cutoff (old enough to have settled)."""
+    p = pay[pay["date"] < cutoff_excl]
+    settled = _settled(d, _paid_dates(d, p))
+    by_party = settled.groupby("party")["days_to_pay"].agg(["median", "size"])
+    default_days = float(settled["days_to_pay"].median()) if len(settled) else 30.0
+    stopped = _stopped_parties(d, pay, cutoff_excl, stopped_paying_days)
+    issued = d[d["doc_date"] < cutoff_excl].copy()
+    issued["outstanding"] = (issued["amount"] - issued["doc_id"].map(p.groupby("reference_id")["settles"].sum())
+                             .fillna(0.0)).clip(lower=0.0)
+    open_docs = issued[issued["outstanding"] > 0.005]
+    by_month: dict[str, float] = {}
+    at_risk = 0.0
+    for _, r in open_docs.iterrows():
+        if r["party"] in stopped:
+            at_risk += float(r["outstanding"])
+            continue
+        own = by_party.loc[r["party"]] if r["party"] in by_party.index else None
+        days = float(own["median"]) if own is not None and own["size"] >= 2 else default_days
+        expected = max(r["doc_date"] + pd.Timedelta(days=round(days)), cutoff_excl)
+        m = str(expected.to_period("M"))
+        by_month[m] = by_month.get(m, 0.0) + float(r["outstanding"])
+    # lag profile from a mature cohort
+    cutoff_m = cutoff_excl.to_period("M")
+    cohort = d[(d["doc_date"] >= (cutoff_m - 18).to_timestamp()) & (d["doc_date"] < (cutoff_m - 6).to_timestamp())]
+    if cohort.empty:
+        cohort = d[d["doc_date"] < cutoff_excl]
+    c_paid = settled[settled["doc_id"].isin(set(cohort["doc_id"]))]
+    lag = ((c_paid["paid_on"].dt.to_period("M") - c_paid["doc_date"].dt.to_period("M"))
+           .map(lambda x: x.n)) if len(c_paid) else pd.Series(dtype=int)
+    base = float(cohort["amount"].sum())
+    profile = [round(float(c_paid.loc[lag == k, "amount"].sum()) / base, 6) if base else 0.0 for k in range(max_lag)]
+    return {"cutoff": str(cutoff_excl.date()), "expected_by_month": {k: round(v, 2) for k, v in sorted(by_month.items())},
+            "expected_total": round(sum(by_month.values()), 2), "open_documents": int(len(open_docs)),
+            "at_risk_stopped_paying": round(at_risk, 2), "stopped_parties": sorted(stopped),
+            "default_days_to_pay": round(default_days, 1), "parties_with_own_history": int((by_party["size"] >= 2).sum()),
+            "lag_profile": profile,
+            "rule": "open documents: issue date + the customer's median days-to-pay (all-customer median with fewer "
+                    "than 2 paid documents; past that date -> first month after the cutoff); customers who stopped "
+                    "paying excluded. New documents: collected by the historical month-lag profile."}
+
+
+def payment_behaviour(settled: pd.DataFrame, late_days: float, min_docs: int, stopped: set,
+                      last_document: dict | None = None, as_of: pd.Timestamp | None = None) -> dict[str, Any]:
+    """Per-customer lateness over every paid document; chronic late payer = median days late above `late_days`
+    across at least `min_docs` paid documents. A customer who has also stopped paying is listed on both lists,
+    but its money is counted once, under stopped paying (its cash tied up here is 0). Cash tied up (what paying
+    on the due date would bring forward) counts only customers still invoiced in the last 90 days."""
+    rows = []
+    for party, g in settled.groupby("party"):
+        med_late = float(g["days_late"].median())
+        rows.append({"party": party, "documents_paid": int(len(g)), "median_days_late": round(med_late, 1),
+                     "median_days_to_pay": round(float(g["days_to_pay"].median()), 1),
+                     "share_paid_late": round(float((g["days_late"] > 0).mean()), 4),
+                     "average_monthly_invoiced": round(float(g["amount"].sum())
+                                                       / max(g["doc_date"].dt.to_period("M").nunique(), 1), 2),
+                     "chronic_late": bool(len(g) >= min_docs and med_late > late_days),
+                     "stopped_paying": party in stopped})
+    rows.sort(key=lambda r: -r["median_days_late"])
+    chronic = [r for r in rows if r["chronic_late"]]
+    for r in chronic:
+        last = (last_document or {}).get(r["party"])
+        r["active"] = bool(as_of is None or (last is not None and (as_of - last).days <= 90))
+        # cash that would arrive earlier if the customer paid on the due date: monthly billing x days late / 30;
+        # a customer who stopped paying is counted under stopped paying only
+        r["cash_tied_up"] = (round(r["average_monthly_invoiced"] * r["median_days_late"] / 30.0, 2)
+                             if r["active"] and not r["stopped_paying"] else 0.0)
+    return {"by_customer": rows, "chronic_late_payers": chronic,
+            "chronic_late_rule": f"median more than {late_days:g} days late across at least {min_docs} paid "
+                                 "invoices",
+            "also_stopped_paying": [r["party"] for r in chronic if r["stopped_paying"]],
+            "cash_tied_up_rule": "average monthly invoicing x median days late / 30, for customers invoiced in the "
+                                 "last 90 days (cash that paying on the due date would bring forward)",
+            "chronic_cash_tied_up": round(sum(r["cash_tied_up"] for r in chronic), 2)}
+
+
 def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFrame, period: tuple[str, str],
-                      stopped_paying_days: int = 60) -> dict[str, Any]:
+                      stopped_paying_days: int = 60, late_payer_days: float = 30,
+                      late_payer_min_documents: int = 3) -> dict[str, Any]:
     """Accrual figures, ageing and collection for one document file.
 
     payments: ledger rows with a reference (any date); tx: the clean in-period ledger (with flow classes)."""
@@ -189,6 +316,22 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
                + [{"stream": f"{k} (no document; counted when paid)", "total": round(float(v), 2)}
                   for k, v in und_by_cat.items()])
 
+    # revenue by month, stream and party on the accrual basis: documents on their issue date, items with no
+    # document when paid (the same split as `streams`); used to trace revenue drops to customers and channels
+    lines = []
+    if kind == RECEIVABLE:
+        doc_lines = in_period.assign(stream=in_period["doc_type"].replace("", "Documented") + " (documents)",
+                                     month=in_period["doc_date"].dt.to_period("M").astype(str),
+                                     who=in_period["party"].replace("", "Unknown"))
+        und = undocumented.assign(
+            stream=undocumented["category"].astype(str) + " (no document; counted when paid)",
+            month=undocumented["month"].astype(str),
+            who=[payer_name(dsc, cp) for dsc, cp in zip(undocumented["description"], undocumented["counterparty"])],
+            amount=undocumented["amount"] * sign)
+        for part in (doc_lines, und):
+            for (m, st, who), v in part.groupby(["month", "stream", "who"])["amount"].sum().items():
+                lines.append({"month": m, "stream": st, "party": who, "amount": round(float(v), 2)})
+
     result: dict[str, Any] = {
         "file": doc["file"], "kind": kind, "kind_basis": doc["kind_basis"], "documents": int(len(d)),
         "documents_in_period": int(len(in_period)), "rows_dropped": doc["rows_dropped"],
@@ -211,6 +354,7 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
         },
         "streams": streams,
         "monthly": monthly,
+        "revenue_lines": lines,
     }
 
     # ---- ageing at the end of the period
@@ -228,15 +372,7 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
     result["overdue_total"] = round(float(overdue["outstanding"].sum()), 2)
 
     # ---- collection speed: documents fully paid inside the period
-    paid_on = {}
-    for ref, g in pay.sort_values("date").groupby("reference_id"):
-        amt = float(d.loc[d["doc_id"] == ref, "amount"].iloc[0]) if (d["doc_id"] == ref).any() else None
-        if amt is None:
-            continue
-        cum = g["settles"].cumsum()
-        hit = g.loc[cum >= amt - TOLERANCE, "date"]
-        if len(hit):
-            paid_on[ref] = hit.iloc[0]
+    paid_on = _paid_dates(d, pay)
     settled = d[d["doc_id"].isin(paid_on)].copy()
     settled["paid_on"] = settled["doc_id"].map(paid_on)
     settled = settled[(settled["paid_on"] >= start) & (settled["paid_on"] < end_excl)]
@@ -281,6 +417,20 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
                                      f"of the period (a customer who never paid: oldest document {stopped_paying_days}+ "
                                      "days overdue)")
 
+    # ---- payment behaviour and expected receipts (receivables only)
+    if kind == RECEIVABLE:
+        stopped_set = {r["party"] for r in result["stopped_paying"]}
+        result["payment_behaviour"] = payment_behaviour(_settled(d, paid_on), late_payer_days,
+                                                        late_payer_min_documents, stopped_set,
+                                                        d.groupby("party")["doc_date"].max().to_dict(), end)
+        result["receipts_forecast"] = receipt_schedule(d, pay, end_excl, stopped_paying_days)
+        # the schedule as it would have been made at the start of each month from the 14th on (rolling-origin
+        # backtest of the forecast), keyed by the first month it forecasts
+        result["receipts_backtests"] = {
+            str(m): {k: v for k, v in receipt_schedule(d, pay, m.to_timestamp(), stopped_paying_days).items()
+                     if k in ("cutoff", "expected_by_month", "lag_profile", "at_risk_stopped_paying")}
+            for m in months[13:]}
+
     # ---- cross-check against the document's own status / payment date
     file_paid = d["paid_date_file"].notna()
     ledger_paid = d["doc_id"].isin(paid_on)
@@ -296,7 +446,8 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
 
 
 def analyse_all(docs: list[dict[str, Any]], payments: pd.DataFrame | None, tx: pd.DataFrame,
-                period: tuple[str, str], stopped_paying_days: int = 60) -> dict[str, Any]:
+                period: tuple[str, str], stopped_paying_days: int = 60, late_payer_days: float = 30,
+                late_payer_min_documents: int = 3) -> dict[str, Any]:
     """{"receivables": analysis | None, "payables": analysis | None, "files": [...]} - one file per kind
     (the one with the most documents)."""
     pay = payments if payments is not None else pd.DataFrame(columns=["date", "amount", "reference_id"])
@@ -307,9 +458,10 @@ def analyse_all(docs: list[dict[str, Any]], payments: pd.DataFrame | None, tx: p
         cands = [x for x in docs if x["kind"] == kind]
         if cands:
             best = max(cands, key=lambda x: len(x["frame"]))
-            out[key] = analyse_documents(best, pay, tx, period, stopped_paying_days)
+            out[key] = analyse_documents(best, pay, tx, period, stopped_paying_days, late_payer_days,
+                                         late_payer_min_documents)
     return out
 
 
-__all__ = ["load_documents", "analyse_documents", "analyse_all", "map_columns", "AGEING_BUCKETS",
+__all__ = ["load_documents", "analyse_documents", "analyse_all", "receipt_schedule", "payment_behaviour", "map_columns", "AGEING_BUCKETS",
            "RECEIVABLE", "PAYABLE"]

@@ -1,6 +1,8 @@
 """Pipeline orchestrator: load -> validate -> Agent 1 -> 2 -> 3 -> 4 -> 5, with validated hand-offs."""
 from __future__ import annotations
 
+import re
+
 import json
 import logging
 import sys
@@ -97,7 +99,8 @@ def run_pipeline(config: Config, stage: str = "all", log: logging.Logger | None 
     # ---- invoices / bills: accrual figures and receivables (not added to the money table)
     docs = load_documents(Path(config.input_dir), roles, report.document_payments, config.date_format)
     documents = analyse_all(docs, report.document_payments, tx, (config.period_start, config.period_end),
-                            config.stopped_paying_days)
+                            config.stopped_paying_days, config.late_payer_median_days,
+                            config.late_payer_min_invoices)
     has_docs = bool(documents["receivables"] or documents["payables"])
     documents["reporting_basis_requested"] = config.reporting_basis or "auto"
     documents["reporting_basis"] = ("accrual" if has_docs else "cash") if config.reporting_basis in (None, "accrual") \
@@ -117,6 +120,14 @@ def run_pipeline(config: Config, stage: str = "all", log: logging.Logger | None 
                     pd.PeriodIndex(report.months, freq="M"), config.opening_cash, documents, frames)
     dq = quality_score(rec, tx, report.rows_loaded, report.rows_valid)
     report.data_quality_score, report.data_quality = dq["score"], dq
+    # the role stage only samples a summary file's columns; state the cell-by-cell reconciliation result instead
+    checked = {f["file"]: f for f in rec["files"] if f.get("status") == "checked"}
+    for name, reason in list(report.files_excluded.items()):
+        if name in checked:
+            f = checked[name]
+            report.files_excluded[name] = re.sub(r"\(\d+% of its figures reproduced\)",
+                                                 f"({f['reproduced']} of {f['cells']} figures reproduced cell by cell)",
+                                                 reason)
     log.info("Data quality %d/100: %d of %d summary figures reproduced, %.1f%% of money unclassified, "
              "%d component difference(s)", dq["score"], rec["figures_reproduced"], rec["figures_checked"],
              100 * dq["components"]["unclassified_share_of_money"], rec["component_difference_count"])

@@ -44,6 +44,14 @@ DEFAULT_BENCHMARKS: dict[str, float] = {
 }
 
 
+# Sub-category / category label keywords for planned, periodic spend (matched on the structured labels only,
+# never on descriptions or vendor names). Such items are expected unless they exceed their own history.
+DEFAULT_PLANNED_SUBCATEGORIES: tuple[str, ...] = (
+    "event", "conference", "sponsorship", "annual", "licence", "license", "renewal", "insurance", "audit",
+)
+DEFAULT_ROUND_NORMAL = ["rent", "event", "insurance", "salar"]   # word starts: rent, events, insurance, salaries
+
+
 @dataclass
 class Config:
     input_dir: Path
@@ -61,6 +69,18 @@ class Config:
     cash_buffer_months: float = 3.0            # minimum cash cushion, in months of gross burn
     anomaly_z_threshold: float = 3.5           # robust z-score cut-off for unusual transactions
     large_txn_share: float = 0.15              # one-off txn > this share of the month's expenses
+    planned_subcategories: list[str] = field(default_factory=lambda: list(DEFAULT_PLANNED_SUBCATEGORIES))
+                                               # sub-category / category label keywords for planned periodic
+                                               # spend: expected unless above the item's own history
+    planned_growth_tolerance: float = 0.5      # a periodic item is expected up to this much above the largest
+                                               # earlier payment to the same payee / sub-category
+    revenue_drop_z_threshold: float = 3.0      # robust z-score of a stream's month-on-month change marking a drop
+    extreme_z_threshold: float = 10.0          # a size outlier this extreme is HIGH on its own
+    round_amount_min: float = 50000.0          # round amount = a multiple of this, for every payee
+    round_normal_categories: list = field(default_factory=lambda: list(DEFAULT_ROUND_NORMAL))
+                                               # category / sub-category words where round amounts are normal
+    customer_loss_share: float = 0.05          # flag a single customer's monthly revenue loss above this share
+                                               # of the previous month's recurring revenue
     monte_carlo_paths: int = 5000
     random_seed: int = 42
     date_format: str = "auto"                  # auto | day-first | month-first (for dates like 03/04/2025)
@@ -77,6 +97,10 @@ class Config:
     receivables_overdue_risk_share: float = 0.25   # overdue receivables above this share of monthly operating
                                                    # revenue raise a receivables risk (high above 2x)
     stopped_paying_days: int = 60              # customer with overdue invoices and no payment for this long
+    late_payer_median_days: float = 30.0       # chronic late payer: median days late above this ...
+    late_payer_min_invoices: int = 3           # ... across at least this many paid invoices
+    recommendation_materiality_share: float = 0.10   # an evidence-based impact worth this share of average
+                                               # monthly operating expenses (cash) is material
     revenue_channels: list[str] = field(default_factory=list)  # counterparties / payment methods that are
                                                # sales channels (many customers), not customers
     volatility_min_mean_to_std: float = 1.0    # coefficient of variation only when |mean| >= this x std
@@ -209,10 +233,28 @@ class Config:
             raise SettingsError("reporting_basis must be 'accrual' or 'cash' (or left out for automatic)")
         if not 0 < self.receivables_overdue_risk_share <= 5:
             raise SettingsError("receivables_overdue_risk_share must be a share of monthly revenue, e.g. 0.25")
+        if self.late_payer_median_days < 0 or self.late_payer_min_invoices < 1:
+            raise SettingsError("late_payer_median_days must be >= 0 and late_payer_min_invoices at least 1")
+        if not 0 < self.recommendation_materiality_share <= 10:
+            raise SettingsError("recommendation_materiality_share must be a share of monthly expenses, e.g. 0.10")
         if self.stopped_paying_days < 1:
             raise SettingsError("stopped_paying_days must be at least 1")
         if not isinstance(self.revenue_channels or [], list):
             raise SettingsError("revenue_channels must be a list of counterparty or payment-method names")
+        if not isinstance(self.planned_subcategories or [], list):
+            raise SettingsError("planned_subcategories must be a list of sub-category / category keywords")
+        if self.planned_growth_tolerance < 0:
+            raise SettingsError("planned_growth_tolerance cannot be negative (0.5 = up to 50% above history)")
+        if self.revenue_drop_z_threshold <= 0:
+            raise SettingsError("revenue_drop_z_threshold must be positive")
+        if self.extreme_z_threshold <= self.anomaly_z_threshold:
+            raise SettingsError("extreme_z_threshold must be above anomaly_z_threshold")
+        if not isinstance(self.round_normal_categories, list):
+            raise SettingsError("round_normal_categories must be a list of words")
+        if self.round_amount_min <= 0:
+            raise SettingsError("round_amount_min must be positive")
+        if not 0 < self.customer_loss_share < 1:
+            raise SettingsError("customer_loss_share must be between 0 and 1")
         if self.one_off_max_months < 1:
             raise SettingsError("one_off_max_months must be at least 1")
         if not isinstance(self.classification_rules or [], list):

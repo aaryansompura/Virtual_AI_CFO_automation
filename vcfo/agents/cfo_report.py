@@ -8,6 +8,7 @@ from ..utils import fmt_money, fmt_money_short, fmt_months, fmt_pct, from_json_n
 from ..validation import render_data_quality
 from .base import Agent, Check, PipelineContext
 from .data_analyst import FinancialDataAnalystAgent
+from .strategy import FinancialStrategyAgent
 
 
 class CFOReportingAgent(Agent):
@@ -52,32 +53,120 @@ class CFOReportingAgent(Agent):
             f"{fmt_money_short(fsum['operating_profit_next_12m'], s)}, ending cash {fmt_money_short(fsum['ending_cash_base'], s)}; "
             f"{fmt_pct(fsum['probability_cash_negative_within_horizon'], 0)} modelled chance of running out of cash.",
         ]
+        rec = fc.get("receipts_from_issued_invoices")
+        if rec:
+            near = sorted(rec["expected_by_month"].items())
+            headline.append(f"Near term: {fmt_money_short(rec['expected_in_horizon'], s)} is expected from "
+                            f"{rec['open_invoices']} invoices already issued ("
+                            + ", ".join(f"{month_label(m)} {fmt_money_short(v, s)}" for m, v in near)
+                            + f"), at each customer's own days-to-pay; "
+                            f"{fmt_money_short(rec['at_risk_stopped_paying'], s)} owed by customers who have stopped "
+                            "paying is not counted.")
+        unc = fc["methodology"].get("revenue_selection", {}).get("uncertainty") or {}
+        if unc.get("flag"):
+            oc = fc["methodology"]["revenue_selection"]["method_outcomes"]
+            headline.append("Forecast uncertainty (MEDIUM): the two best-backtested revenue methods disagree - "
+                            + "; ".join(f"{m}: 12-month revenue {fmt_money_short(oc[m]['revenue_next_12m'], s)}, "
+                                        f"break-even {month_label(oc[m]['breakeven_month']) if oc[m]['breakeven_month'] else 'none in horizon'}"
+                                        for m in unc["top_two"]) + ". Plan for both.")
         rc = fs.get("receivables")
         if rc:
+            fired = (rc.get("risk") or {}).get("triggers_fired") or []
+            pb = rc.get("payment_behaviour") or {}
             headline.append(
                 f"Receivables: {fmt_money_short(rc['outstanding_total'], s)} outstanding, "
                 f"{fmt_money_short(rc['overdue_total'], s)} overdue "
                 f"({fmt_pct(rc['overdue_share_of_monthly_revenue'])} of monthly revenue"
-                + (f", above the {fmt_pct(rc['overdue_risk_threshold'], 0)} risk threshold" if rc["risk"] else "")
+                + (f", above the {fmt_pct(rc['overdue_risk_threshold'], 0)} risk threshold"
+                   if "share of revenue" in fired else "")
                 + f"); customers take {rc['collection']['average_days_to_collect']} days to pay on average; "
-                f"{len(rc['stopped_paying'])} customer(s) have stopped paying.")
-        if st["savings_scenario"]["monthly_savings"]:
-            sc = st["savings_scenario"]
-            bench = all(o.get("estimate_basis") in ("benchmark", "assumed rate")
-                        for o in st["cost_opportunities"] if o["recurring"] and o.get("monthly_savings"))
-            headline.append(f"{'Benchmark-based estimate: savings' if bench else 'Identified savings'} of "
-                            f"{fmt_money_short(sc['monthly_savings'], s)}/month would extend runway "
-                            f"from {fmt_months(from_json_number(sc['runway_before']))} to "
-                            f"{fmt_months(from_json_number(sc['runway_after']))}"
-                            + (" (estimated from assumed benchmarks and saving rates, not measured)." if bench else "."))
+                f"{len(rc['stopped_paying'])} customer(s) have stopped paying"
+                + (f"; {len(pb['chronic_late_payers'])} pay chronically late "
+                   f"({fmt_money_short(pb['chronic_cash_tied_up'], s)} of cash held back"
+                   + (f"; {', '.join(pb['also_stopped_paying'])} also stopped paying and is counted once, there"
+                      if pb.get("also_stopped_paying") else "") + ")"
+                   if pb.get("chronic_late_payers") else "")
+                + (f". Receivables triggers fired: {', '.join(fired)} (of {len(rc['triggers'])})."
+                   if rc.get("triggers") else "."))
+        # only savings measured from the data belong here; assumption-based savings are in section 6
+        ms = st["savings_scenario"].get("measured") or {}
+        if ms.get("monthly_savings"):
+            headline.append(f"Measured savings of {fmt_money_short(ms['monthly_savings'], s)}/month would extend "
+                            f"runway from {fmt_months(from_json_number(st['savings_scenario']['runway_before']))} to "
+                            f"{fmt_months(from_json_number(ms['runway_after']))}.")
         top = st["recommendations"][:3]
-        return {"headline": headline, "top_actions": [f"{r['title']} ({r['priority']})" for r in top],
+        return {"headline": headline,
+                "top_actions": [f"{r['title']} ({r['priority']}"
+                                + (f"; evidence-based impact {fmt_money_short(r['evidence_impact'], s)}"
+                                   if r.get("evidence_impact") else
+                                   f"; target: close a {fmt_money_short(r['target_amount'], s)} annual cash gap - "
+                                   "a goal, not a measured impact" if r.get("target_amount") else "") + ")"
+                                for r in top],
                 "checks": [c.__dict__ for c in ctx.checks],
                 "generated_on": _dt.date.today().isoformat()}
 
+    @staticmethod
+    def _render_methods(fc: dict, s: str) -> list[str]:
+        """Rolling-backtest scores per revenue method, the top two side by side when they disagree, and the
+        near-term receipts expected from invoices already issued."""
+        sel = fc["methodology"].get("revenue_selection")
+        if not sel:
+            return []
+        ch, oc, unc = sel["chosen"], sel["method_outcomes"], sel["uncertainty"]
+        L = [f"**Revenue methods, rolling-origin backtest** ({len(sel['origins'])} origins, "
+             f"{sel['origins'][0] if sel['origins'] else '-'} to {sel['origins'][-1] if sel['origins'] else '-'}; "
+             f"chosen: months 1-3 **{ch['months_1_3']}**, months 4-12 **{ch['months_4_12']}**"
+             + (f"; {sel['fallback']}" if sel["fallback"] else "") + ")", "",
+             md_table(["Method", "WAPE months 1-3", "Test periods", "WAPE months 4-12", "Test periods",
+                       "12-month revenue", "Break-even"],
+                      [(m + (" *" if m in ch.values() else ""), fmt_pct(x["months_1_3"]), x["test_periods_1_3"],
+                        fmt_pct(x["months_4_12"]), x["test_periods_4_12"],
+                        fmt_money(oc[m]["revenue_next_12m"], s),
+                        month_label(oc[m]["breakeven_month"]) if oc[m]["breakeven_month"] else "none in horizon")
+                       for m, x in sel["scores"].items() if m in oc], "lrrrrrl"), ""]
+        if unc.get("flag"):
+            L += [f"**[MEDIUM] Forecast uncertainty:** the two best-backtested methods ({' and '.join(unc['top_two'])}) "
+                  f"disagree - {'; '.join(unc['reasons'])}. Both are shown:", "",
+                  md_table(["Method", "Overall WAPE", "12-month revenue", "12-month operating profit", "Ending cash",
+                            "Break-even"],
+                           [(m, fmt_pct(sel["scores"][m]["overall"]), fmt_money(oc[m]["revenue_next_12m"], s),
+                             fmt_money(oc[m]["operating_profit_next_12m"], s), fmt_money(oc[m]["ending_cash"], s),
+                             month_label(oc[m]["breakeven_month"]) if oc[m]["breakeven_month"] else "none in horizon")
+                            for m in unc["top_two"]], "lrrrrl"), ""]
+        npm = sel["no_path_to_profitability"]
+        L += [f"Methods with no profitable month in the horizon: {npm['without_breakeven']} of {npm['methods']} "
+              f"({', '.join(npm['methods_without_breakeven']) or 'none'}); the no-path-to-profitability risk is raised "
+              "only when most methods agree.", ""]
+        rec = fc.get("receipts_from_issued_invoices")
+        if rec:
+            L += [f"**Near term - expected from invoices already issued:** "
+                  f"{fmt_money(rec['expected_in_horizon'], s)} from {rec['open_invoices']} open invoices at each "
+                  f"customer's own days-to-pay ({fmt_money(rec['at_risk_stopped_paying'], s)} owed by customers who "
+                  "have stopped paying is excluded). This is its own line: it is part of the revenue forecast only "
+                  "in the horizon bands where the invoice-receipts method is chosen.", "",
+                  md_table(["Month", "Expected from open invoices"],
+                           [(month_label(m), fmt_money(v, s)) for m, v in sorted(rec["expected_by_month"].items())]
+                           + [("**Total**", f"**{fmt_money(rec['expected_in_horizon'], s)}**")], "lr"), ""]
+        return L
+
+    @staticmethod
+    def _assumed_figures(st: dict, s: str) -> set[str]:
+        """Every assumption-based amount, as the report would print it."""
+        vals = [r["assumed_impact"] for r in st["recommendations"] if r.get("assumed_impact")]
+        vals += [o["monthly_savings"] for o in st["cost_opportunities"]
+                 if o.get("estimate_basis") in ("benchmark", "assumed rate") and o.get("monthly_savings")]
+        sc = st["savings_scenario"]
+        if sc.get("assumption_based") and sc["monthly_savings"]:
+            vals += [sc["monthly_savings"], sc["annual_savings"]]
+        return {f(v, s) for v in vals for f in (fmt_money, fmt_money_short)}
+
     def verify(self, d: dict, ctx: PipelineContext) -> list[Check]:
         fs, cf = ctx.results["financial_summary"], ctx.results["cash_flow"]
+        summary = " ".join(d["headline"] + d["top_actions"])
+        leaked = sorted(x for x in self._assumed_figures(ctx.results["strategy"], ctx.sym) if x in summary)
         return [
+            self.check_true("executive summary holds only evidence-based figures", not leaked,
+                            ("assumption-based figures found: " + ", ".join(leaked)) if leaked else ""),
             self.check_true("all upstream integrity checks passed",
                             all(c["passed"] or not c["critical"] for c in d["checks"]),
                             f"{sum(c['passed'] for c in d['checks'])}/{len(d['checks'])} passed"),
@@ -132,6 +221,15 @@ class CFOReportingAgent(Agent):
         if fs["anomalies"]:
             L += ["", "**Top 10 unusual transactions**", "",
                   *FinancialDataAnalystAgent.render_unusual(fs["anomalies"], s)]
+        if fs.get("recurring_cost_changes"):
+            L += ["", *FinancialDataAnalystAgent.render_cost_changes(fs["recurring_cost_changes"], s)]
+        if fs.get("revenue_drops") or fs.get("revenue_drops_seasonal"):
+            L += ["", *FinancialDataAnalystAgent.render_revenue_drops(fs.get("revenue_drops") or [], s,
+                                                                    "**Revenue drops by stream**",
+                                                                    seasonal=fs.get("revenue_drops_seasonal"))]
+        cl = fs.get("customer_losses")
+        if cl:
+            L += ["", *FinancialDataAnalystAgent.render_customer_losses(cl, s, "**Revenue lost from customers**")]
 
         # --- receivables
         L += ["", *(FinancialDataAnalystAgent.render_receivables(fs.get("receivables"), s, "## Receivables")
@@ -161,10 +259,12 @@ class CFOReportingAgent(Agent):
 
         # --- forecast
         L += ["", "## 4. Forecasts", "",
-              f"Revenue model: **{meth['revenue_model']['model']}** (holdout WAPE "
+              f"Revenue model: **{meth['revenue_model']['model']}** (rolling backtest WAPE "
               f"{fmt_pct(meth['revenue_model']['backtest_wape'])}); expense model: **{meth['expense_model']['model']}** "
               f"(holdout WAPE {fmt_pct(meth['expense_model']['backtest_wape'])}). Forecast confidence: "
-              f"**{meth['confidence']['level']}**.", "",
+              f"**{meth['confidence']['level']}**"
+              + (" (capped at medium because the forecast uncertainty warning fired)"
+                 if meth["confidence"].get("capped_by_uncertainty") else "") + ".", "", *self._render_methods(fc, s),
               md_table(["Month", "Revenue", "Revenue 80% range", "Expenses", "Operating profit", "Cash (base)",
                         "Cash (downside)", "P(cash<0)"],
                        [(month_label(m["month"]), fmt_money(m["revenue"]["forecast"], s),
@@ -186,10 +286,22 @@ class CFOReportingAgent(Agent):
         L += [f"- **[{r['severity'].upper()}] {r['risk']}** - {r['detail']}" for r in st["risks"]] or ["- None material."]
 
         # --- recommendations
-        L += ["", "## 6. Strategic recommendations", ""]
+        L += ["", "## 6. Strategic recommendations", "",
+              *FinancialStrategyAgent.render_ranking(st["recommendations"], s), ""]
         for r in st["recommendations"]:
             L += [f"{r['rank']}. **[{r['priority'].upper()}] {r['title']}** - {r['action']}",
-                  f"   - *Why:* {r['rationale']} *Impact:* {r['impact']}. *When:* {r['timeframe']}."]
+                  f"   - *Why:* {r['rationale']} *Impact:* {r['impact']}. *When:* {r['timeframe']}."
+                  + (f" *Priority:* {r['priority_reason']}." if r.get("priority_reason") else "")]
+        sc = st["savings_scenario"]
+        if sc["monthly_savings"]:
+            L += ["", f"**Savings scenario{' (assumption-based)' if sc.get('assumption_based') else ''}:** "
+                      f"savings of {fmt_money(sc['monthly_savings'], s)}/month ({fmt_money(sc['annual_savings'], s)}"
+                      f"/year) would change net burn from {fmt_money(sc['net_burn_before'], s)} to "
+                      f"{fmt_money(sc['net_burn_after'], s)} and runway from "
+                      f"{fmt_months(from_json_number(sc['runway_before']))} to "
+                      f"{fmt_months(from_json_number(sc['runway_after']))}"
+                      + (". Estimated from assumed benchmarks and saving rates, not measured from this company's "
+                         "data; it is kept out of the executive summary." if sc.get("assumption_based") else ".")]
         if st["overspending"]:
             L += ["", "**Overspending signals:** " + " ".join(o["explanation"] for o in st["overspending"][:4])]
 

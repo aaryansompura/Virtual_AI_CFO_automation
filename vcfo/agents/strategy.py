@@ -21,6 +21,19 @@ CLOUD_SAVINGS_ASSUMPTION = 0.20     # rightsizing / reserved capacity on cloud s
 OVERSPEND_CLOSE_ASSUMPTION = 0.50   # share of the gap to benchmark assumed closable in 1-2 quarters
 MATERIALITY = 0.01                  # ignore gaps smaller than 1% of monthly operating expenses
 BENCHMARK_BASES = {"benchmark", "assumed rate"}   # estimates that rest on assumed benchmarks / rates
+FIRED_SEVERITIES = {"critical", "high", "medium"}  # a linked risk at one of these levels has "fired"
+# confidence that the measured impact is realised (0-1); the basis is stated on every recommendation
+CONFIDENCE = {
+    "financing": (0.9, "cash need measured from the ledger's burn and cash balance"),
+    "duplicates": (0.7, "measured duplicates; recovery needs the payee to confirm"),
+    "collect_open": (0.8, "overdue invoices from customers still paying"),
+    "collect_stopped": (0.3, "overdue invoices from customers who have stopped paying"),
+    "late_payers": (0.6, "measured lateness; depends on customers accepting firmer terms"),
+    "accelerating": (0.5, "measured growth in spend; only part of it is discretionary"),
+    "break_even": (0.5, "measured cash gap; closing it needs several levers"),
+    "concentration": (0.25, "revenue at risk from one customer, not a gain"),
+    "assumed": (0.3, "impact rests on an assumed benchmark or saving rate"),
+}
 
 
 def _vendor(desc: str) -> str:
@@ -166,7 +179,18 @@ class FinancialStrategyAgent(Agent):
         scenario = {"monthly_savings": r2(monthly_savings), "annual_savings": r2(monthly_savings * 12),
                     "net_burn_before": r2(net_burn), "net_burn_after": r2(new_burn),
                     "runway_before": cf["burn"]["runway_months"],
-                    "runway_after": r2(new_runway) if math.isfinite(new_runway) else math.inf}
+                    "runway_after": r2(new_runway) if math.isfinite(new_runway) else math.inf,
+                    "assumption_based": any(o.get("estimate_basis") in BENCHMARK_BASES
+                                            for o in opportunities if o["recurring"] and o.get("monthly_savings"))}
+        # the same scenario counting only savings measured from the data (the executive summary uses this one)
+        measured = sum(o["monthly_savings"] or 0 for o in opportunities
+                       if o["recurring"] and o.get("estimate_basis") not in BENCHMARK_BASES)
+        m_burn = max(0.0, net_burn - measured)
+        m_runway = (cash / m_burn if m_burn > 0 else math.inf) if cash > 0 else 0.0
+        scenario["measured"] = {"monthly_savings": r2(measured), "net_burn_after": r2(m_burn),
+                                "runway_after": r2(m_runway) if math.isfinite(m_runway) else math.inf,
+                                "one_off_recoveries": r2(sum(o.get("one_off_recovery") or 0 for o in opportunities
+                                                             if o.get("estimate_basis") not in BENCHMARK_BASES))}
 
         health = self._health(cf, fc, fs)
         recs = self._recommendations(ctx, fs, cf, fc, overspending, opportunities, risks, scenario, recent_rev)
@@ -225,7 +249,23 @@ class FinancialStrategyAgent(Agent):
                                     f"(threshold {fmt_pct(rc['overdue_risk_threshold'], 0)}); "
                                     f"{len(rc['stopped_paying'])} customer(s) have stopped paying"
                                     + (f" ({', '.join(r['party'] for r in rc['stopped_paying'][:3])})"
-                                       if rc["stopped_paying"] else "") + "."})
+                                       if rc["stopped_paying"] else "") + "."
+                                    + (f" Triggers fired: {', '.join(rc['risk']['triggers_fired'])} (of: "
+                                       + ", ".join(t["trigger"] for t in rc["triggers"]) + ")."
+                                       if rc["risk"].get("triggers_fired") else ""),
+                          "triggers_fired": rc["risk"].get("triggers_fired", [])})
+        pb = (rc or {}).get("payment_behaviour") or {}
+        if pb.get("chronic_late_payers"):
+            tied = pb["chronic_cash_tied_up"]
+            risks.append({"risk": "Chronic late payers",
+                          "severity": "medium" if tied >= self._materiality(ctx, fs) else "low",
+                          "source": "Financial Data Analyst",
+                          "detail": f"{len(pb['chronic_late_payers'])} customer(s) pay {pb['chronic_late_rule']}; "
+                                    f"{fmt_money(tied, ctx.sym)} of cash would arrive earlier if they paid on the due "
+                                    "date"
+                                    + (f"; {', '.join(pb['also_stopped_paying'])} also stopped paying and "
+                                       "is counted there, not here" if pb.get("also_stopped_paying") else "")
+                                    + "."})
         if fs["anomalies"]:
             risks.append({"risk": "Unusual transactions", "severity": "low", "source": "Financial Data Analyst",
                           "detail": f"{len(fs['anomalies'])} flagged transaction(s) need review for errors, "
@@ -267,9 +307,20 @@ class FinancialStrategyAgent(Agent):
                               "forecast accuracy (actual vs forecast) as standing KPIs."})
         return out
 
+    @staticmethod
+    def _materiality(ctx, fs) -> float:
+        """Impact threshold: recommendation_materiality_share x average monthly operating expenses (cash, full
+        months)."""
+        full = [m["expenses_cash"] for m in fs["monthly"] if not m["partial"]] or [m["expenses_cash"]
+                                                                                    for m in fs["monthly"]]
+        return float(ctx.config.recommendation_materiality_share) * (float(np.mean(full)) if full else 0.0)
+
     def _recommendations(self, ctx, fs, cf, fc, overspending, opps, risks, scenario, recent_rev) -> list[dict]:
         s = ctx.sym
         recs = []
+        risk_names = {r["risk"] for r in risks}
+        cash_risks = sorted({r["risk"] for r in risks if r["source"] == "Cash Flow Analyst"}
+                            | ({"Cash depletion", "Base-case cash-out", "Downside cash-out"} & risk_names))
         runway = from_json_number(cf["burn"]["runway_months"])
         net_burn = cf["burn"]["net_burn"]
         if net_burn > 0 and runway is not None and runway < 12:
@@ -279,7 +330,9 @@ class FinancialStrategyAgent(Agent):
                          "action": f"Start a raise or bridge for about {fmt_money(max(target, 0), s)} to reach 18 "
                                    "months of runway; fundraising typically takes 3-6 months.",
                          "rationale": f"Runway is {fmt_months(runway)} at a net burn of {fmt_money(net_burn, s)}/month.",
-                         "impact": f"+{fmt_money(max(target, 0), s)} cash", "timeframe": "Start this month"})
+                         "impact": f"+{fmt_money(max(target, 0), s)} cash", "timeframe": "Start this month",
+                         "impact_amount": max(target, 0), "impact_kind": "cash needed", "evidence": "measured",
+                         "confidence_key": "financing", "linked_risks": cash_risks})
         elif net_burn > 0 and runway is not None and runway < 18:
             recs.append({"priority": "medium", "title": "Plan the next raise",
                          "action": "Prepare the fundraising plan and investor pipeline now so a raise can start with "
@@ -288,9 +341,11 @@ class FinancialStrategyAgent(Agent):
                                       f"{ctx.config.cash_buffer_months:g}-month safety buffer around "
                                       + (month_label(cf["projection_breaches"]["below_buffer"])
                                          if cf["projection_breaches"]["below_buffer"] else "the end of the runway") + ".",
-                         "impact": "Avoids a forced raise on weak terms", "timeframe": "Next quarter"})
+                         "impact": "Avoids a forced raise on weak terms", "timeframe": "Next quarter",
+                         "linked_risks": cash_risks})
         for o in opps[:4]:
             annual = (o.get("monthly_savings") or 0) * 12
+            measured = o.get("estimate_basis") not in BENCHMARK_BASES
             recs.append({"priority": "high" if annual > 0.05 * 12 * max(net_burn, 1) else "medium",
                          "title": o["title"],
                          "action": _action_for(o),
@@ -298,7 +353,12 @@ class FinancialStrategyAgent(Agent):
                          "impact": (f"~{fmt_money(o['monthly_savings'], s)}/month ({fmt_money(annual, s)}/year)"
                                     if o["recurring"] else f"~{fmt_money(o.get('one_off_recovery'), s)} one-off"),
                          "timeframe": "30-60 days",
-                         "benchmark_based": o.get("estimate_basis") in BENCHMARK_BASES})
+                         "benchmark_based": o.get("estimate_basis") in BENCHMARK_BASES,
+                         "impact_amount": annual if o["recurring"] else (o.get("one_off_recovery") or 0.0),
+                         "impact_kind": "annual saving" if o["recurring"] else "one-off recovery",
+                         "evidence": "measured" if measured else "assumed",
+                         "confidence_key": "duplicates" if measured else "assumed",
+                         "linked_risks": ["Unusual transactions"] if not o["recurring"] else []})
         covered = {o["category"] for o in opps[:4]} | {o["std_category"] for o in opps[:4] if o.get("std_category")}
         for ov in [o for o in overspending if o["type"] == "accelerating spend"
                    and o["category"] not in covered and o.get("std_category") not in covered][:2]:
@@ -306,7 +366,10 @@ class FinancialStrategyAgent(Agent):
                          "action": f"Freeze discretionary {ov['category']} spend until ROI is shown; require approval "
                                    "above a set threshold.",
                          "rationale": ov["explanation"], "impact": f"Up to {fmt_money(ov['excess_monthly'], s)}/month",
-                         "timeframe": "This quarter"})
+                         "timeframe": "This quarter",
+                         "impact_amount": max(ov["excess_monthly"] or 0, 0) * 12, "impact_kind": "annual saving",
+                         "evidence": "measured", "confidence_key": "accelerating",
+                         "linked_risks": ["Costs outgrowing revenue"]})
         payroll = next((o for o in overspending if o.get("std_category") == "Payroll"
                         and o["type"] == "above benchmark"), None)
         if payroll:
@@ -316,14 +379,18 @@ class FinancialStrategyAgent(Agent):
                                    "milestone; review contractor vs employee mix.",
                          "rationale": payroll["explanation"],
                          "impact": "Slows burn growth; payroll is the largest cost", "timeframe": "Immediately",
-                         "benchmark_based": True})
+                         "benchmark_based": True, "evidence": "assumed", "confidence_key": "assumed"})
         conc = next((r for r in risks if r["risk"] == "Revenue concentration"), None)
         if conc:
+            top = fs["customers"]["top_customer"]
             recs.append({"priority": "high" if conc["severity"] == "high" else "medium",
                          "title": "Reduce customer concentration",
                          "action": "Lock in the top account with a multi-year contract and set a target that no "
                                    "single customer exceeds 20% of revenue.",
-                         "rationale": conc["detail"], "impact": "Lower revenue risk", "timeframe": "2-3 quarters"})
+                         "rationale": conc["detail"], "impact": "Lower revenue risk", "timeframe": "2-3 quarters",
+                         "impact_amount": top["total"] / max(fs["period"]["months"], 1) * 12,
+                         "impact_kind": "annual revenue at risk", "evidence": "measured",
+                         "confidence_key": "concentration", "linked_risks": ["Revenue concentration"]})
         be = fc["summary"]["breakeven_month_base"]
         # break-even uses the cash view: survival depends on cash, not on invoices issued
         recent_cash = [m["operating_profit_cash"] for m in fs["monthly"] if not m["partial"]][-3:]
@@ -336,9 +403,16 @@ class FinancialStrategyAgent(Agent):
                                       "(cash basis); base forecast "
                                       + (f"reaches break-even in {month_label(be)}." if be else
                                          "does not reach break-even within the horizon."),
-                         "impact": "Path to self-sufficiency", "timeframe": "6-12 months"})
+                         "impact": "Path to self-sufficiency", "timeframe": "6-12 months",
+                         "impact_amount": gap * 12, "impact_kind": "target: annual cash gap to close",
+                         "evidence": "target", "confidence_key": "break_even",
+                         "linked_risks": ["Operating losses", "No path to profitability in horizon"]})
         rc = fs.get("receivables")
         if rc and rc.get("risk"):
+            stopped_amt = sum(r["overdue"] for r in rc["stopped_paying"])
+            open_amt = max(rc["overdue_total"] - stopped_amt, 0.0)
+            c_open, c_stop = CONFIDENCE["collect_open"][0], CONFIDENCE["collect_stopped"][0]
+            conf = (c_open * open_amt + c_stop * stopped_amt) / rc["overdue_total"] if rc["overdue_total"] else 0.0
             recs.append({"priority": "high" if rc["risk"]["severity"] == "high" else "medium",
                          "title": "Collect overdue invoices",
                          "action": "Chase the top overdue customers this week, pause service for accounts that have "
@@ -346,8 +420,27 @@ class FinancialStrategyAgent(Agent):
                          "rationale": f"{fmt_money(rc['overdue_total'], s)} is overdue "
                                       f"({fmt_pct(rc['overdue_share_of_monthly_revenue'])} of monthly revenue); "
                                       f"{len(rc['stopped_paying'])} customer(s) have stopped paying; average "
-                                      f"{rc['collection']['average_days_to_collect']} days to collect.",
-                         "impact": f"Up to {fmt_money(rc['overdue_total'], s)} cash", "timeframe": "30 days"})
+                                      f"{rc['collection']['average_days_to_collect']} days to collect. Receivables "
+                                      f"triggers fired: {', '.join(rc['risk'].get('triggers_fired') or ['share of revenue'])}.",
+                         "impact": f"Up to {fmt_money(rc['overdue_total'], s)} cash", "timeframe": "30 days",
+                         "impact_amount": rc["overdue_total"], "impact_kind": "one-off cash", "evidence": "measured",
+                         "confidence": round(conf, 2),
+                         "confidence_basis": f"{c_open:.0%} on {fmt_money(open_amt, s)} owed by customers still "
+                                             f"paying, {c_stop:.0%} on {fmt_money(stopped_amt, s)} owed by customers "
+                                             "who have stopped paying (amount-weighted)",
+                         "linked_risks": ["Overdue receivables"]})
+        pb = (rc or {}).get("payment_behaviour") or {}
+        if pb.get("chronic_late_payers") and pb["chronic_cash_tied_up"] > 0:
+            names = ", ".join(r["party"] for r in pb["chronic_late_payers"] if r["cash_tied_up"] > 0)
+            recs.append({"priority": "medium", "title": "Put chronic late payers on firmer terms",
+                         "action": "Move these customers to auto-debit, advance billing or a late-payment fee, and "
+                                   f"review credit limits: {names}.",
+                         "rationale": f"{len(pb['chronic_late_payers'])} customer(s) pay {pb['chronic_late_rule']}.",
+                         "impact": f"~{fmt_money(pb['chronic_cash_tied_up'], s)} cash brought forward",
+                         "timeframe": "This quarter",
+                         "impact_amount": pb["chronic_cash_tied_up"], "impact_kind": "cash brought forward",
+                         "evidence": "measured", "confidence_key": "late_payers",
+                         "linked_risks": ["Chronic late payers", "Overdue receivables"]})
         # recommendations whose impact rests on assumed benchmarks or assumed saving rates are capped at MEDIUM
         for r in recs:
             r.setdefault("benchmark_based", False)
@@ -369,19 +462,51 @@ class FinancialStrategyAgent(Agent):
                          "action": f"Have finance review the {len(fs['anomalies'])} flagged items and tighten approval "
                                    "rules for one-off payments.",
                          "rationale": "See Unusual Transactions in the financial summary.", "impact": "Control",
-                         "timeframe": "2 weeks"})
+                         "timeframe": "2 weeks", "linked_risks": ["Unusual transactions"]})
         recs.append({"priority": "low", "title": "Institutionalise monthly reporting",
                      "action": "Close the books monthly, re-run the Virtual CFO and compare forecast vs actual.",
                      "rationale": "Forecast confidence is " + fc["methodology"]["confidence"]["level"] + "; more "
                                   "history and regular tracking improve it.",
                      "impact": "Decision quality", "timeframe": "Ongoing"})
-        # within a priority, recommendations measured from the data come before benchmark-based ones
-        for r in recs:
-            r.setdefault("benchmark_based", False)
-        recs.sort(key=lambda r: (PRIORITY_ORDER[r["priority"]], r["benchmark_based"]))
+        self._score(recs, risks, self._materiality(ctx, fs), s)
+        # rank: priority, then evidence-based impact x confidence, then measured before benchmark-based
+        recs.sort(key=lambda r: (PRIORITY_ORDER[r["priority"]], -r["score"], r["benchmark_based"]))
         for i, r in enumerate(recs, 1):
             r["rank"] = i
         return recs
+
+    @staticmethod
+    def _score(recs: list[dict], risks: list[dict], threshold: float, s: str) -> None:
+        """Score = evidence-based impact x confidence (assumption-based impacts and targets score 0). An evidence-based
+        recommendation linked to a HIGH / MEDIUM (or critical) risk that has fired is at least HIGH when its
+        evidence-based impact is above the materiality threshold."""
+        sev = {r["risk"]: r["severity"] for r in risks}
+        for r in recs:
+            r.setdefault("benchmark_based", False)
+            r.setdefault("evidence", "none")
+            r.setdefault("impact_amount", None)
+            r.setdefault("impact_kind", None)
+            r["linked_risks"] = [x for x in r.get("linked_risks", []) if x in sev]
+            key = r.pop("confidence_key", None)
+            if "confidence" not in r:
+                r["confidence"], r["confidence_basis"] = CONFIDENCE[key] if key else (0.0, "no measurable impact")
+            amt = float(r["impact_amount"] or 0.0)
+            r["evidence_impact"] = r2(amt if r["evidence"] == "measured" else 0.0)
+            r["assumed_impact"] = r2(amt) if r["evidence"] == "assumed" and amt else None
+            r["target_amount"] = r2(amt) if r["evidence"] == "target" and amt else None
+            r["impact_amount"] = r2(amt) if r["impact_amount"] is not None else None
+            r["score"] = r2(r["evidence_impact"] * r["confidence"])
+            fired = [x for x in r["linked_risks"] if sev[x] in FIRED_SEVERITIES]
+            r["fired_risks"] = fired
+            if (r["evidence"] == "measured" and fired and r["evidence_impact"] > threshold
+                    and PRIORITY_ORDER[r["priority"]] > PRIORITY_ORDER["high"]):
+                r["priority_before_rule"] = r["priority"]
+                r["priority"] = "high"
+                r["priority_reason"] = (f"raised to HIGH: evidence-based impact {fmt_money(r['evidence_impact'], s)} "
+                                        f"is above the materiality threshold {fmt_money(threshold, s)} and it "
+                                        f"addresses fired risk(s): {', '.join(f'{x} ({sev[x]})' for x in fired)}")
+        for r in recs:
+            r["materiality_threshold"] = r2(threshold)
 
     def verify(self, d: dict, ctx: PipelineContext) -> list[Check]:
         sc = d["savings_scenario"]
@@ -394,11 +519,41 @@ class FinancialStrategyAgent(Agent):
                             all(r.get("rationale") for r in d["recommendations"])),
             self.check_true("savings estimates are non-negative",
                             all((o["monthly_savings"] or 0) >= 0 for o in d["cost_opportunities"])),
+            self.check_true("recommendations rank by priority, then evidence-based impact x confidence",
+                            all((PRIORITY_ORDER[a["priority"]], -a["score"]) <= (PRIORITY_ORDER[b["priority"]], -b["score"])
+                                for a, b in zip(d["recommendations"], d["recommendations"][1:]))),
+            self.check_true("score = evidence-based impact x confidence; assumed impacts score 0",
+                            all(abs(r["score"] - (r["evidence_impact"] or 0) * r["confidence"]) < 0.05
+                                and (r["evidence"] == "measured" or not r["evidence_impact"])
+                                for r in d["recommendations"])),
+            self.check_true("material evidence-based recommendations tied to a fired risk are at least HIGH",
+                            all(PRIORITY_ORDER[r["priority"]] <= PRIORITY_ORDER["high"]
+                                for r in d["recommendations"] if r["evidence"] == "measured" and r["fired_risks"]
+                                and (r["evidence_impact"] or 0) > r["materiality_threshold"])),
             self.check_true("benchmark-based recommendations are at most MEDIUM and labelled",
                             all(PRIORITY_ORDER[r["priority"]] >= PRIORITY_ORDER["medium"]
                                 and "(benchmark-based)" in r["title"]
                                 for r in d["recommendations"] if r.get("benchmark_based"))),
         ]
+
+    @staticmethod
+    def render_ranking(recs: list[dict], s: str) -> list[str]:
+        """Ranking table: priority, then evidence-based impact x confidence; shared with the CFO report."""
+        thr = recs[0]["materiality_threshold"] if recs else 0
+        return [f"Ranked by priority, then score = evidence-based impact x confidence. Assumption-based impacts score "
+                f"0 (shown separately), and so do targets (a gap to close, not a measured saving). An evidence-based recommendation tied to a fired HIGH / MEDIUM risk is at "
+                f"least HIGH when its impact exceeds the materiality threshold of {fmt_money(thr, s)}.", "",
+                md_table(["#", "Priority", "Recommendation", "Evidence-based impact", "Confidence", "Score",
+                          "Assumed impact / target", "Fired risks"],
+                         [(r["rank"], r["priority"].upper(), r["title"],
+                           (fmt_money(r["evidence_impact"], s) + (f" ({r['impact_kind']})" if r["impact_kind"] else ""))
+                           if r["evidence_impact"] else "-",
+                           f"{r['confidence']:.2f}" if r["evidence_impact"] else "-",
+                           fmt_money(r["score"], s) if r["score"] else "-",
+                           fmt_money(r["assumed_impact"], s) + " (assumed)" if r.get("assumed_impact")
+                           else f"{fmt_money(r['target_amount'], s)} (target, not a measured impact)"
+                           if r.get("target_amount") else "-",
+                           ", ".join(r["fired_risks"]) or "-") for r in recs], "rllrrrrl")]
 
     def render(self, d: dict, ctx: PipelineContext) -> str:
         s = ctx.sym
@@ -439,10 +594,13 @@ class FinancialStrategyAgent(Agent):
               if d["risks"] else "No material risks identified.",
               "", "## Potential improvements", ""]
         L += [f"- **{i['area']}:** {i['detail']}" for i in d["improvements"]]
-        L += ["", "## Actionable recommendations", ""]
+        L += ["", "## Actionable recommendations", "",
+              *self.render_ranking(d["recommendations"], s), ""]
         for r in d["recommendations"]:
             L += [f"{r['rank']}. **[{r['priority'].upper()}] {r['title']}** - {r['action']}",
                   f"   - *Why:* {r['rationale']}", f"   - *Expected impact:* {r['impact']} | *When:* {r['timeframe']}"]
+            if r.get("priority_reason"):
+                L.append(f"   - *Priority:* {r['priority_reason']}.")
         L += ["", "## Assumptions", "",
               f"- Reference spend ceilings (share of revenue): "
               + ", ".join(f"{k} {v:.0%}" for k, v in ctx.config.benchmarks.items())
