@@ -65,6 +65,14 @@ def write_ledger(inp: Path) -> None:
                 "income", 60000 + 713 * k, f"G-{y}{m:02d}")
             row(date(y, m, 4), "Payment received", "Delta Ltd", "Subscription Revenue", "Customer collection",
                 "income", 40000 + 391 * k, f"D-{y}{m:02d}")
+        # seasonal power bill: every July is double; a hosting bill with a spike each November and a price
+        # rise (10,000 -> 15,000) in Feb 2026, so Nov 2026 must be compared with Nov 2025 scaled by +50%
+        row(date(y, m, 13), "Power bill", "Power Co", "Utilities", "Power", "expense",
+            (40000 if (y, m) == (2025, 7) else 41000) if m == 7 else 20000 + (k % 3) * 100)
+        cloud = 15000 if (y, m) >= (2026, 2) else 10000 + (k % 3) * 50
+        if m == 11:
+            cloud = 30000 if y == 2025 else 42000
+        row(date(y, m, 13), "Hosting bill", "Cloud Co", "Utilities", "Hosting", "expense", cloud)
         orders = 6 if m == 9 else 20 + k % 4                  # the channel falls every September (seasonal)
         for j in range(orders):
             row(date(y, m, 1 + j), f"Online order {y}{m:02d}{j:02d}", "WebShop online orders", "Self-serve Sales",
@@ -215,6 +223,26 @@ class AnomalyJudgementTest(unittest.TestCase):
         self.assertEqual(cl["flagged"], [])               # no single customer passes 5% ...
         self.assertEqual([m["month"] for m in cl["churn_months_flagged"]], ["2025-10"])   # ... the month does
         self.assertEqual(cl["churn_months_flagged"][0]["churned_total"], 80000)
+
+    # ---- expenses against the same payee's same month last year
+    def test_a_payment_in_line_with_the_same_month_last_year_is_not_flagged(self) -> None:
+        self.assertIn(("2025-07-13", "Power bill"), self.flagged)          # no year of history yet
+        self.assertNotIn(("2026-07-13", "Power bill"), self.flagged)
+        c = self.cleared[("2026-07-13", "Power bill")]
+        self.assertEqual(c["same_month_last_year"], 40000)
+        self.assertIn("same month last year", c["why"])
+        self.assertIn("+2%", c["why"])
+
+    def test_same_month_last_year_is_scaled_by_a_recorded_cost_change(self) -> None:
+        cc = [x for x in self.fs["recurring_cost_changes"] if x["description"] == "Hosting bill"]
+        self.assertEqual([x["date"] for x in cc], ["2026-02-13"])
+        self.assertIn(("2025-11-13", "Hosting bill"), self.flagged)
+        self.assertNotIn(("2026-11-13", "Hosting bill"), self.flagged)     # 42,000 vs 30,000 x 1.5 = 45,000
+        c = self.cleared[("2026-11-13", "Hosting bill")]
+        self.assertEqual(c["same_month_last_year"], 30000)
+        self.assertAlmostEqual(c["expected_after_cost_changes"], 30000 * 15000 / cc[0]["previous_level"], delta=0.01)
+        self.assertGreater(42000, 30000 * 1.3)                              # would be flagged without the scaling
+        self.assertIn("1 recorded cost change", c["why"])
 
     # ---- revenue drops against the same month last year
     def test_a_drop_matching_the_same_month_last_year_is_seasonal(self) -> None:

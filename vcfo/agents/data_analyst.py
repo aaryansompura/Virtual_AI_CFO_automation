@@ -21,6 +21,7 @@ REFUND_WINDOW_DAYS = 180    # a later receipt of the same amount from the same p
 PAYEE_HISTORY_MIN = 6       # earlier payments to / from the same party needed to judge a payment against them
 PAYEE_HISTORY_WINDOW = 12   # ... the most recent this many EARLIER payments (never later ones)
 MIN_DEVIATION = 0.25        # and the payment must be at least this much above their median
+SAME_MONTH_TOLERANCE = 0.30  # within +this of the same payee's amount in the same month last year = expected
 MIN_SPREAD_SHARE = 0.10     # outlier spread = larger of the robust spread and this share of the median
 REPEAT_PERIODS = 2          # a new amount repeated by this many following payments is a recurring cost change
 REPEAT_TOLERANCE = 0.10     # ... "repeated" = within this share of the new amount
@@ -420,6 +421,47 @@ class FinancialDataAnalystAgent(Agent):
                 add_size(idx, f"size outlier: one-off payment = {share:.0%} of {month_label(r['month'])} "
                               f"expenses in a non-recurring category", 3.0 + share * 5, "one-off")
 
+        # 2a. same month last year: with 12+ months of the payee's history, an outgoing payment within
+        #     +SAME_MONTH_TOLERANCE of what the same payee was paid in the same month a year earlier (scaled by
+        #     any recurring cost change recorded in between) is expected, not flagged
+        cleared: list[dict] = []
+        grp_cols = ["category", "sub", "payee"]
+        first_month = exp_op.groupby(grp_cols)["month"].transform("min")
+        month_paid = exp_op.groupby(grp_cols + ["month"])["amount"].sum().abs()
+        for idx in [i for i in list(size) if i in exp_op.index]:
+            r = exp_op.loc[idx]
+            ly = r["month"] - 12
+            if first_month[idx] > ly:
+                continue                                # less than 12 months of this payee's history
+            key = (r["category"], r["sub"], r["payee"])
+            base = float(month_paid.get(key + (ly,), 0.0))
+            if base <= 0:
+                continue                                # nothing paid to this payee in that month last year
+            ly_end = ly.to_timestamp(how="end")
+            steps = [c for c in cost_changes
+                     if (c["category"], c["sub_category"], c["payee"]) == key
+                     and ly_end < pd.Timestamp(c["date"]) <= r["date"]]
+            adjusted = base
+            for c in steps:
+                adjusted *= c["new_amount"] / c["previous_level"] if c["previous_level"] else 1.0
+            x = abs(float(r["amount"]))
+            if x > adjusted * (1 + SAME_MONTH_TOLERANCE):
+                continue
+            cleared.append({"date": str(r["date"].date()), "description": r["description"],
+                            "category": r["category"], "sub_category": r["sub"], "amount": r2(float(r["amount"])),
+                            "planned": False, "same_month_last_year": r2(base), "expected_after_cost_changes":
+                            r2(adjusted),
+                            "why": f"same month last year: {fmt_money(base, sym)} paid to {r['payee']} in "
+                                   f"{month_label(ly)}"
+                                   + (f", {fmt_money(adjusted, sym)} after {len(steps)} recorded cost change(s)"
+                                      if steps else "")
+                                   + f"; this payment is {fmt_pct(x / adjusted - 1, 0, True)} "
+                                   f"(within {fmt_pct(SAME_MONTH_TOLERANCE, 0, True)})"})
+            del size[idx]
+            kinds[idx].discard("size")
+            kinds[idx].discard("one-off")
+            extreme.pop(idx, None)
+
         # 2b. planned / periodic spend is judged against its own history, not against everyday payments
         def label_group(r) -> tuple:
             return (r["category"], r["sub"]) if r["sub"] else (r["category"], "payee:" + r["payee"])
@@ -427,7 +469,6 @@ class FinancialDataAnalystAgent(Agent):
         group_key = pd.Series([label_group(r) for _, r in exp_op.iterrows()], index=exp_op.index, dtype=object)
         group_months = exp_op.groupby(group_key)["month"].nunique()
         periodic_max = max(2, int(np.ceil(len(months) / 6)))     # active in at most ~2 months a year
-        cleared: list[dict] = []
         # every planned / periodic payment is checked (not only size candidates): a payee with too few earlier
         # payments for the size test can still exceed its sub-category's history
         for idx in exp_op.index:
@@ -1166,7 +1207,9 @@ class FinancialDataAnalystAgent(Agent):
               f"never used), flagged above {cfg.anomaly_z_threshold} and {MIN_DEVIATION:.0%}+ above their median; "
               f"a payment within {MIN_DEVIATION:.0%} of the one just before it continues that level; at least "
               f"{PAYEE_HISTORY_MIN} earlier payments are needed. A payee's first payment is compared with the "
-              "earlier payments in its category instead. Incoming money is only compared with the same customer's own payments; sales channels are "
+              "earlier payments in its category instead. With 12+ months of the payee's history, a payment within "
+              f"{fmt_pct(SAME_MONTH_TOLERANCE, 0, True)} of what the same payee was paid in the same month last year "
+              "(scaled by any recurring cost change recorded since) is expected and not flagged. Incoming money is only compared with the same customer's own payments; sales channels are "
               "not tested.",
               f"- Revenue anomalies: robust z-score of each stream's month-on-month % change against its other "
               f"months (full months only), a drop at or below -{cfg.revenue_drop_z_threshold}. HIGH when the drop is "
