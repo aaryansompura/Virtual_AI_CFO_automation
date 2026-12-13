@@ -7,9 +7,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ..analytics import herfindahl, last_vs_prior, robust_z, robust_z_against, trend_stats
+from ..analytics import below_usual, herfindahl, is_seasonal, same_period_last_year, last_vs_prior, robust_z, robust_z_against, trend_stats
 from ..classification import FINANCING, INVESTING, OPERATING_REVENUE, OPEX, OTHER_INCOME, TRANSFER
-from ..utils import fmt_money, fmt_money_short, fmt_pct, md_table, month_label, payer_name, r2, safe_div
+from ..utils import first_upper, fmt_money, fmt_money_short, fmt_pct, md_table, month_label, payer_name, r2, safe_div
+from ..workdays import WorkCalendar
 from .base import Agent, Check, PipelineContext
 
 
@@ -32,7 +33,9 @@ IMMATERIAL_SHARE = 0.01     # an item under this share of average monthly expens
 REVENUE_DROP_HIGH_SHARE = 0.05
 RECV_90_PLUS_SHARE = 0.10        # 90+ days overdue above this share of monthly revenue fires a receivables trigger
 RECV_CONCENTRATION_SHARE = 0.50  # one customer owing this share of all overdue invoices fires a trigger   # a stream drop worth this share of the previous month's total revenue is HIGH
-SIGNALS = ("size outlier", "new payee", "round amount", "weekend", "vague description")
+SIGNALS = ("size outlier", "new payee", "round amount", "weekend / holiday", "vague description")
+IRREGULAR_FALLS = 3          # a stream that fell this far in this many separate periods is irregular by nature ...
+IRREGULAR_SHARE = 0.20       # ... when they cover at least this share of its months
 PLACEHOLDER_WORDS = {"misc", "miscellaneous", "sundry", "sundries", "various", "unspecified", "general", "other",
                      "others", "tbd", "na"}
 GENERIC_WORDS = {"payment", "payments", "paid", "pay", "services", "service", "vendor", "vendors", "expense",
@@ -109,6 +112,12 @@ class FinancialDataAnalystAgent(Agent):
             basis_label = "accrual revenue, cash-basis expenses (no payables data)"
         else:
             basis_label = "cash-basis revenue (no receivables data), accrual expenses"
+        basis_label += ctx.rep
+        pnl = docs.get("pnl") if basis == "accrual" else None
+        if pnl:                     # profit and loss rebuilt from every file, excluding sales tax (vcfo/accrual.py)
+            m_rev, m_exp = (pd.Series({pd.Period(m["month"], freq="M"): m[k] for m in pnl["monthly"]})
+                            .reindex(months, fill_value=0.0) for k in ("revenue", "expenses"))
+            basis_label = pnl["basis_label"]
         total_rev, total_exp = float(m_rev.sum()), float(m_exp.sum())
         net = total_rev - total_exp
         cash_rev, cash_exp = float(m_rev_cash.sum()), float(m_exp_cash.sum())
@@ -138,21 +147,33 @@ class FinancialDataAnalystAgent(Agent):
 
         # -- expense categories
         cats = []
-        for cat, g in exp.groupby("category"):
-            total = float(-g["amount"].sum())
-            series = (-g.groupby("month")["amount"].sum()).reindex(full, fill_value=0.0)
+        if pnl:
+            sources = [(c["category"], c["std_category"], c["transactions"], c["basis"],
+                        pd.Series({pd.Period(k, freq="M"): v for k, v in c["monthly"].items()}))
+                       for c in pnl["costs"]]
+        else:
+            sources = [(cat, g["std_category"].mode().iat[0], len(g), "ledger, when paid",
+                        -g.groupby("month")["amount"].sum()) for cat, g in exp.groupby("category")]
+        for cat, std, n_tx, how, by_m in sources:
+            total = float(by_m.sum())
+            series = by_m.reindex(full, fill_value=0.0)
             recent, prior, change = last_vs_prior(series)
-            cats.append({"category": cat, "std_category": g["std_category"].mode().iat[0],
+            cats.append({"category": cat, "std_category": std, "basis": how,
                          "total": r2(total), "share_of_expenses": r2(safe_div(total, total_exp), 4),
                          "share_of_revenue": r2(safe_div(total, total_rev), 4),
-                         "transactions": int(len(g)), "months_active": int(g["month"].nunique()),
+                         "transactions": int(n_tx), "months_active": int((by_m != 0).sum()),
                          "avg_monthly": r2(float(series.sum()) / n_full), "recent_3m_avg": r2(recent),
                          "prior_3m_avg": r2(prior), "recent_change": r2(change, 4),
+                         "same_period_last_year": (ly := same_period_last_year(series)),
+                         "seasonal": is_seasonal(change, ly),
                          "monthly": {str(k): r2(v) for k, v in series.items()}})
         cats.sort(key=lambda c: -c["total"])
 
         # -- revenue streams & customer concentration
-        if basis == "accrual" and recv:
+        if pnl:
+            streams = [{"category": x["stream"], "total": x["total"], "share": r2(safe_div(x["total"], total_rev), 4)}
+                       for x in pnl["streams"]]
+        elif basis == "accrual" and recv:
             streams = [{"category": x["stream"], "total": r2(x["total"]), "share": r2(safe_div(x["total"], total_rev), 4)}
                        for x in recv["streams"]]
         else:
@@ -178,10 +199,15 @@ class FinancialDataAnalystAgent(Agent):
         }
 
         channel_names = {c["name"] for c in customers["channels"]}
+        if pnl:
+            channel_names |= set(pnl["ledger_channels"]) | set(pnl["channels"])
+            customers = self._customers_accrual(pd.DataFrame(pnl["revenue_lines"]), pnl["channels"], channel_names)
         anomalies, cleared, cost_changes = self._anomalies(tx, m_exp_cash, months, cfg, ctx.sym, channel_names)
-        lines, line_basis = self._revenue_lines(rev, recv if basis == "accrual" else None)
+        lines, line_basis = self._revenue_lines(rev, recv if basis == "accrual" else None, pnl)
+        line_basis = line_basis.replace("before sales tax", f"before {ctx.tax_name}") if pnl else line_basis + ctx.incl
         revenue_drops, seasonal_drops = self._revenue_drops(lines, line_basis, full, m_rev, channel_names,
-                                                            cfg.revenue_drop_z_threshold, ctx.sym)
+                                                            cfg.revenue_drop_z_threshold, ctx.sym,
+                                                            cfg.stream_drop_share, (pnl or {}).get("weekly") or {})
         customer_losses = self._customer_losses(lines, line_basis, full, channel_names, cfg.customer_loss_share,
                                                 cfg.revenue_drop_z_threshold)
 
@@ -189,7 +215,7 @@ class FinancialDataAnalystAgent(Agent):
             "period": {"start": ctx.validation.date_start, "end": ctx.validation.date_end,
                        "months": len(months), "full_months": len(full),
                        "partial_months": ctx.validation.partial_months},
-            "totals": {"basis": basis, "basis_label": basis_label,
+            "totals": {"basis": basis, "basis_label": basis_label, "reporting_tax": ctx.rep, "cash_tax": ctx.incl,
                        "revenue": r2(total_rev), "expenses": r2(total_exp), "operating_profit": r2(net),
                        "operating_margin": r2(safe_div(net, total_rev), 4),
                        "cash": {"revenue": r2(cash_rev), "expenses": r2(cash_exp),
@@ -215,7 +241,14 @@ class FinancialDataAnalystAgent(Agent):
             "revenue_drops": revenue_drops,
             "revenue_drops_seasonal": seasonal_drops,
             "customer_losses": customer_losses,
-            "receivables": self._receivables(recv, m_rev, full, cfg, ctx.sym),
+            "receivables": self._receivables(recv, m_rev * (1 + pnl["sales_tax_rate"]) if pnl else m_rev, full, cfg,
+                                             ctx.sym, bool(pnl and pnl["sales_tax_rate"]), ctx.incl, ctx.tax_name),
+            "payables": {**payb, "tax": ctx.incl} if payb else payb,
+            "pnl": ({k: v for k, v in pnl.items() if k not in ("revenue_lines", "streams", "costs", "monthly", "weekly")}
+                    if pnl else None),
+            "working_capital": docs.get("working_capital") or [],
+            "cross_checks": docs.get("findings") or [],
+            "files_used": docs.get("files_used") or {},
         }
         data["insights"] = self._insights(data, ctx)
         return data
@@ -242,7 +275,7 @@ class FinancialDataAnalystAgent(Agent):
             methods = {str(m).strip().lower() for m in g["payment_method"] if str(m).strip()} \
                 if "payment_method" in g else set()
             active = max(g["month"].nunique(), 1)
-            refs = g["reference_id"].replace("", np.nan).dropna() if "reference_id" in g else pd.Series(dtype=str)
+            refs = g.loc[g["reference_id"].fillna("") != "", "reference_id"] if "reference_id" in g else pd.Series(dtype=str)
             if name.lower() in listed or methods & listed:
                 channels[name] = "listed in revenue_channels (company_profile.json)"
             elif len(refs) and refs.nunique() / active >= CHANNEL_MIN_REFS:
@@ -270,8 +303,32 @@ class FinancialDataAnalystAgent(Agent):
         }
 
     @staticmethod
-    def _receivables(recv: dict | None, m_rev: pd.Series, full, cfg, sym: str = "") -> dict | None:
-        """Receivables analysis from the invoice documents plus the overdue-vs-revenue risk test."""
+    def _customers_accrual(lines: pd.DataFrame, channels: dict[str, str], known: set) -> dict[str, Any]:
+        """Revenue concentration from the rebuilt profit and loss: invoice customers by name; marketplaces, online
+        orders and other pooled receipts are channels."""
+        by = lines.groupby("party")["amount"].sum().sort_values(ascending=False)
+        total = float(by.sum())
+        chan = [p for p in by.index if p in channels or p in known]
+        named = by.drop(chan)
+        named = named[named > 0]
+        return {"basis": "invoice customer names", "distinct_sources": int(len(by)), "distinct_customers": int(len(named)),
+                "channels": [{"name": k, "total": r2(float(by[k])), "share": r2(safe_div(float(by[k]), total), 4),
+                              "why": channels.get(k, "pools many orders")} for k in chan],
+                "channel_share": r2(safe_div(float(by[chan].sum()), total), 4) if chan else 0.0,
+                "top": [{"name": k, "total": r2(float(v)), "share": r2(safe_div(float(v), total), 4)}
+                        for k, v in named.head(10).items()],
+                "top_customer": ({"name": named.index[0], "total": r2(float(named.iloc[0])),
+                                  "share": r2(safe_div(float(named.iloc[0]), total), 4)} if len(named) else None),
+                "top_share": r2(safe_div(float(named.iloc[0]), total), 4) if len(named) else None,
+                "top5_share": r2(safe_div(float(named.head(5).sum()), total), 4) if len(named) else None,
+                "hhi": r2(herfindahl(named / named.sum()), 4) if len(named) else None,
+                "share_denominator": "all operating revenue (reporting basis), channels included"}
+
+    @staticmethod
+    def _receivables(recv: dict | None, m_rev: pd.Series, full, cfg, sym: str = "",
+                     tax_included: bool = False, incl: str = "", tax_name: str = "sales tax") -> dict | None:
+        """Receivables analysis from the invoice documents plus the overdue-vs-revenue risk test. Invoices include
+        sales tax, so m_rev must too."""
         if not recv:
             return None
         recent = full[-3:]
@@ -285,7 +342,8 @@ class FinancialDataAnalystAgent(Agent):
         triggers = [
             {"trigger": "share of revenue", "fired": bool(share is not None and share > limit),
              "value": r2(share, 4), "threshold": limit,
-             "detail": f"overdue = {fmt_pct(share)} of monthly operating revenue (threshold {fmt_pct(limit, 0)})"},
+             "detail": f"overdue = {fmt_pct(share)} of monthly {f'revenue incl. {tax_name}' if tax_included else 'operating revenue' + incl} "
+                       f"(threshold {fmt_pct(limit, 0)})"},
             {"trigger": "90+ days", "fired": bool(monthly_rev > 0 and b90 > RECV_90_PLUS_SHARE * monthly_rev),
              "value": r2(b90), "threshold": r2(RECV_90_PLUS_SHARE * monthly_rev),
              "detail": f"{fmt_money(b90, sym)} more than 90 days past due (threshold {fmt_pct(RECV_90_PLUS_SHARE, 0)} "
@@ -311,7 +369,10 @@ class FinancialDataAnalystAgent(Agent):
                                      "fire; otherwise MEDIUM"}
         return {**recv, "monthly_revenue_reference": r2(monthly_rev), "triggers": triggers,
                 "monthly_revenue_reference_basis": "average operating revenue of the last 3 full months "
-                                                   "(reporting basis)",
+                                                   "(reporting basis)"
+                                                   + (f", with {tax_name} added back because invoices include it"
+                                                      if tax_included else ""),
+                "monthly_revenue_label": f"monthly revenue incl. {tax_name}" if tax_included else "monthly revenue" + incl, "tax": incl,
                 "overdue_share_of_monthly_revenue": r2(share, 4), "overdue_risk_threshold": limit,
                 "risk": risk}
 
@@ -335,6 +396,7 @@ class FinancialDataAnalystAgent(Agent):
         extreme: dict[int, str] = {}        # size outliers extreme enough to be HIGH on their own
         level: dict[int, tuple[float, str]] = {}    # size outlier -> (median it was compared with, what)
         ext_thr, round_min = cfg.extreme_z_threshold, cfg.round_amount_min
+        calendar = cfg.calendar() if hasattr(cfg, "calendar") else WorkCalendar()
         round_words = [str(w).strip().lower() for w in (cfg.round_normal_categories or []) if str(w).strip()]
 
         def add_size(idx: int, reason: str, score: float, kind: str = "size") -> None:
@@ -400,7 +462,9 @@ class FinancialDataAnalystAgent(Agent):
             if len(follow) < REPEAT_PERIODS or not all(abs(f - x) / x <= REPEAT_TOLERANCE for f in follow):
                 continue
             r, (med, what) = exp_op.loc[idx], level[idx]
-            cost_changes.append({"date": str(r["date"].date()), "description": r["description"],
+            new_hire = prior[idx] == 0 and bool(r.get("linked_file"))     # a known payee's first payment, e.g. a joiner
+            if not new_hire:
+                cost_changes.append({"date": str(r["date"].date()), "description": r["description"],
                                  "category": r["category"], "sub_category": r["sub"], "payee": r["payee"],
                                  "previous_level": r2(med), "compared_with": what, "new_amount": r2(x),
                                  "change": r2(x - med), "change_pct": r2(safe_div(x - med, med), 4),
@@ -421,22 +485,26 @@ class FinancialDataAnalystAgent(Agent):
                 add_size(idx, f"size outlier: one-off payment = {share:.0%} of {month_label(r['month'])} "
                               f"expenses in a non-recurring category", 3.0 + share * 5, "one-off")
 
-        # 2a. same month last year: with 12+ months of the payee's history, an outgoing payment within
+        # 2a. same month last year: with 12+ months of the payee's (or customer's) history, a payment within
         #     +SAME_MONTH_TOLERANCE of what the same payee was paid in the same month a year earlier (scaled by
-        #     any recurring cost change recorded in between) is expected, not flagged
+        #     any recurring cost change recorded in between) is expected, not flagged. Festivals move between
+        #     months, so the largest single payment one month either side of it counts as well
         cleared: list[dict] = []
         grp_cols = ["category", "sub", "payee"]
-        first_month = exp_op.groupby(grp_cols)["month"].transform("min")
-        month_paid = exp_op.groupby(grp_cols + ["month"])["amount"].sum().abs()
-        for idx in [i for i in list(size) if i in exp_op.index]:
-            r = exp_op.loc[idx]
+        first_month = op.groupby(grp_cols)["month"].transform("min")
+        month_paid = op.groupby(grp_cols + ["month"])["amount"].sum().abs()
+        largest = op.assign(a=op["amount"].abs()).groupby(grp_cols + ["month"])["a"].max()
+        for idx in [i for i in list(size) if i in op.index]:
+            r = op.loc[idx]
+            paid_word = "received from" if r["amount"] > 0 else "paid to"
             ly = r["month"] - 12
             if first_month[idx] > ly:
                 continue                                # less than 12 months of this payee's history
             key = (r["category"], r["sub"], r["payee"])
-            base = float(month_paid.get(key + (ly,), 0.0))
+            when, base = max(((m, float((month_paid if m == ly else largest).get(key + (m,), 0.0)))
+                              for m in (ly, ly - 1, ly + 1)), key=lambda t: t[1])
             if base <= 0:
-                continue                                # nothing paid to this payee in that month last year
+                continue                                # nothing paid to this payee around that month last year
             ly_end = ly.to_timestamp(how="end")
             steps = [c for c in cost_changes
                      if (c["category"], c["sub_category"], c["payee"]) == key
@@ -451,8 +519,8 @@ class FinancialDataAnalystAgent(Agent):
                             "category": r["category"], "sub_category": r["sub"], "amount": r2(float(r["amount"])),
                             "planned": False, "same_month_last_year": r2(base), "expected_after_cost_changes":
                             r2(adjusted),
-                            "why": f"same month last year: {fmt_money(base, sym)} paid to {r['payee']} in "
-                                   f"{month_label(ly)}"
+                            "why": f"same {'month' if when == ly else 'season'} last year: {fmt_money(base, sym)} {paid_word} {r['payee']} in "
+                                   f"{month_label(when)}"
                                    + (f", {fmt_money(adjusted, sym)} after {len(steps)} recorded cost change(s)"
                                       if steps else "")
                                    + f"; this payment is {fmt_pct(x / adjusted - 1, 0, True)} "
@@ -571,9 +639,10 @@ class FinancialDataAnalystAgent(Agent):
                     and abs(float(r["amount"])) % round_min == 0):
                 signals.append("round amount")
                 reasons.append(f"round amount: a multiple of {fmt_money(round_min, sym)}")
-            if r["date"].dayofweek >= 5:
-                signals.append("weekend")
-                reasons.append(f"weekend: dated on a {r['date'].day_name()}")
+            off = calendar.day_off(r["date"])
+            if off:
+                signals.append(off[0])
+                reasons.append(f"{off[0]}: dated on {'a ' if off[0] == 'weekend' else ''}{off[1]}")
             if _vague(r["description"], sub, payee, r.get("reference_id", "")):
                 signals.append("vague description")
                 reasons.append(f"vague description: '{r['description']}' does not say what was bought")
@@ -615,9 +684,11 @@ class FinancialDataAnalystAgent(Agent):
         return found[:100], cleared, cost_changes
 
     @staticmethod
-    def _revenue_lines(rev: pd.DataFrame, recv: dict | None) -> tuple[pd.DataFrame, str]:
+    def _revenue_lines(rev: pd.DataFrame, recv: dict | None, pnl: dict | None = None) -> tuple[pd.DataFrame, str]:
         """Revenue by month, stream and payer on the reporting basis: invoices on their issue date when receivables
         documents exist (items with no invoice when paid), otherwise ledger receipts."""
+        if pnl:
+            return pd.DataFrame(pnl["revenue_lines"]), "accrual, before sales tax (invoice, order and settlement dates)"
         if recv and recv.get("revenue_lines"):
             return pd.DataFrame(recv["revenue_lines"]), "accrual (invoice issue dates; items with no invoice when paid)"
         return (pd.DataFrame({"month": rev["month"].astype(str), "stream": rev["category"],
@@ -694,8 +765,14 @@ class FinancialDataAnalystAgent(Agent):
                         "month's recurring revenue, whether or not total revenue fell"}
 
     def _revenue_drops(self, lines: pd.DataFrame, basis: str, full, m_rev: pd.Series, channels: set,
-                       z_thr: float, sym: str = "") -> tuple[list[dict], list[dict]]:
-        """Month-on-month drops in each revenue stream, each linked to the customers and channels behind it.
+                       z_thr: float, sym: str = "", fall_share: float = 0.25,
+                       weekly: dict | None = None) -> tuple[list[dict], list[dict]]:
+        """Revenue drops in every stream, and in every sales channel inside a stream, whether or not any customer
+        churned. Two tests, either is enough:
+          sudden fall  the month-on-month change is a robust outlier (below);
+          below usual  revenue is at least fall_share below the median of the 3 months before, and at least
+                       fall_share below what the rest of the business did over the same months. This finds a
+                       collapse in a volatile stream, and leaves out a slow month the whole business shared.
 
         A stream's monthly change (in %) is scored with a robust z-score against all its other monthly changes;
         a change at or below -z_thr is a drop. Uses the reporting basis: invoices on their issue date when
@@ -708,7 +785,13 @@ class FinancialDataAnalystAgent(Agent):
         if lines.empty or len(fm) < 7:
             return [], []
         out, seasonal = [], []
+        all_rev = lines.groupby("month")["amount"].sum().reindex(fm).fillna(0.0).to_numpy(dtype=float)
+        units = []
         for stream, g in lines.groupby("stream"):
+            units.append((stream, None, g))
+            if g["party"].nunique() > 1:
+                units += [(stream, p, g[g["party"] == p]) for p in sorted(set(g["party"]) & channels)]
+        for stream, channel, g in units:
             by = (g.pivot_table(index="party", columns="month", values="amount", aggfunc="sum")
                   .reindex(columns=fm).fillna(0.0))
             x = by.sum(axis=0).to_numpy(dtype=float)
@@ -716,16 +799,42 @@ class FinancialDataAnalystAgent(Agent):
             ok = prev > 0
             if ok.sum() < 6:
                 continue
+            label = channel or stream
+            usual, below = below_usual(x, all_rev - x, all_rev, fall_share)
             pct = np.where(ok, (cur - prev) / np.where(ok, prev, 1.0), np.nan)
             z = np.full(len(pct), np.nan)
             z[ok] = robust_z(pct[ok])
             typical = float(np.median(pct[ok]))
-            for k in np.where(ok & (np.nan_to_num(z, nan=0.0) <= -z_thr) & (pct < 0))[0]:
+            sudden = ok & (np.nan_to_num(z, nan=0.0) <= -z_thr) & (np.nan_to_num(pct, nan=0.0) < 0)
+            gaps = np.where(usual > 0, x / np.where(usual > 0, usual, 1.0) - 1, 0.0)
+            low = gaps <= -fall_share
+            falls = int((low[1:] & ~low[:-1]).sum())            # separate periods, not months
+            irregular = falls >= IRREGULAR_FALLS and low[3:].mean() >= IRREGULAR_SHARE
+            for k in np.where(sudden | below[1:])[0]:
                 m0, m1 = fm[k], fm[k + 1]
+                if not sudden[k] and k > 0 and below[k]:
+                    continue                            # the same dip going on: reported once, from its first month
+                if channel and any(y["stream"] == stream and y["month"] == m1 for y in out):
+                    continue                            # already reported for the stream, with this channel named
+                if not sudden[k] and irregular and gaps[k + 1] > np.delete(gaps, k + 1).min() - fall_share:
+                    seasonal.append({"stream": label, "month": m1, "change": r2(float(cur[k] - prev[k])),
+                                     "change_pct": r2(pct[k], 4), "robust_z": r2(z[k]), "same_month_last_year": None,
+                                     "why": f"irregular by nature: {fmt_pct(fall_share, 0)} or more below its previous 3 "
+                                            f"months in {falls} separate periods"})
+                    continue
+                if not sudden[k] and k + 1 >= 12 and usual[k + 1 - 12] > 0:
+                    gap, gap_ly = x[k + 1] / usual[k + 1] - 1, x[k + 1 - 12] / usual[k + 1 - 12] - 1
+                    if gap_ly <= gap * SEASONAL_DROP_SHARE:
+                        seasonal.append({"stream": label, "month": m1, "change": r2(float(cur[k] - prev[k])),
+                                         "change_pct": r2(pct[k], 4), "robust_z": r2(z[k]), "same_month_last_year":
+                                         {"month": fm[k + 1 - 12], "change_pct": r2(gap_ly, 4)},
+                                         "why": f"seasonal: {month_label(fm[k + 1 - 12])} was also "
+                                                f"{fmt_pct(gap_ly, 0, True)} against its previous 3 months"})
+                        continue
                 ly = float(pct[k - 12]) if k >= 12 and ok[k - 12] else None
                 same_month = ({"month": fm[k + 1 - 12], "change_pct": r2(ly, 4)} if ly is not None else None)
-                if ly is not None and ly <= pct[k] * SEASONAL_DROP_SHARE:
-                    seasonal.append({"stream": stream, "month": m1, "change": r2(float(cur[k] - prev[k])),
+                if sudden[k] and ly is not None and ly <= pct[k] * SEASONAL_DROP_SHARE:
+                    seasonal.append({"stream": label, "month": m1, "change": r2(float(cur[k] - prev[k])),
                                      "change_pct": r2(pct[k], 4), "robust_z": r2(z[k]),
                                      "same_month_last_year": same_month,
                                      "why": f"seasonal: {month_label(fm[k + 1 - 12])} also moved "
@@ -766,8 +875,18 @@ class FinancialDataAnalystAgent(Agent):
                     parts.append(f"{len(contract)} customer(s) paid less ({fmt_money_short(contract_t, sym)})")
                 if growth > 0:
                     parts.append(f"partly offset by {fmt_money_short(growth, sym)} of growth elsewhere")
+                expected = float(usual[k + 1]) if usual[k + 1] > 0 else float(prev[k])
+                back = next((fm[j] for j in range(k + 2, len(fm)) if x[j] >= (1 - fall_share) * expected), None)
+                dip = self._dip(weekly.get(stream) if weekly and not channel else None, m1, fall_share)
+                if dip:
+                    parts.insert(0, f"low from {dip['from']} to {dip['to']}"
+                                    + (f", weekly orders down from about {dip['orders_before']} to {dip['orders_lowest']}"
+                                       if dip.get("orders_before") else ""))
                 out.append({
-                    "stream": stream, "month": m1, "previous_month": m0, "basis": basis,
+                    "stream": stream, "channel": channel, "name": label,
+                    "found_by": [n for n, hit in (("sudden fall", sudden[k]), ("below usual", below[k + 1])) if hit],
+                    "expected": r2(expected), "shortfall": r2(max(expected - float(cur[k]), 0.0)),
+                    "recovered": back, "dip": dip, "month": m1, "previous_month": m0, "basis": basis,
                     "previous": r2(prev[k]), "current": r2(cur[k]), "change": r2(change),
                     "change_pct": r2(pct[k], 4), "robust_z": r2(z[k]), "typical_change_pct": r2(typical, 4),
                     "same_month_last_year": same_month,
@@ -781,12 +900,38 @@ class FinancialDataAnalystAgent(Agent):
         out.sort(key=lambda a: (SEVERITY_ORDER[a["severity"]], a["change"]))
         return out, seasonal
 
+    @staticmethod
+    def _dip(weeks: list[dict] | None, month: str, share: float) -> dict | None:
+        """First and last day of the longest run of weeks below (1 - share) x the 8 weeks before the month."""
+        if not weeks:
+            return None
+        m = pd.Period(month, freq="M")
+        w = pd.DataFrame(weeks)
+        w["start"], w["end"] = pd.to_datetime(w["start"]), pd.to_datetime(w["end"])
+        before = w[w["end"] < m.start_time].tail(8)
+        near = w[(w["end"] >= m.start_time) & (w["start"] <= m.end_time)]
+        if len(before) < 4 or near.empty:
+            return None
+        usual, runs, run = float(before["amount"].median()), [], []
+        for r in near.itertuples():
+            if r.amount < (1 - share) * usual:
+                run.append(r)
+            else:
+                runs, run = runs + [run], []
+        best = max(runs + [run], key=len)
+        if not best:
+            return None
+        orders = {"orders_before": int(before["orders"].median()), "orders_lowest": int(min(r.orders for r in best))} \
+            if "orders" in w and before["orders"].notna().all() else {}
+        return {"from": str(best[0].start.date()), "to": str(best[-1].end.date()), "weeks": len(best),
+                "usual_week": r2(usual), "lowest_week": r2(min(float(r.amount) for r in best)), **orders}
+
     def _insights(self, d: dict, ctx: PipelineContext) -> list[dict]:
         s = ctx.sym
         t, tr = d["totals"], d["trends"]
         ins = []
         profit_word = "profit" if t["operating_profit"] >= 0 else "loss"
-        cash_view = (f" On a cash basis: operating {'profit' if t['cash']['operating_profit'] >= 0 else 'loss'} of "
+        cash_view = (f" On a cash basis{t['cash_tax']}: operating {'profit' if t['cash']['operating_profit'] >= 0 else 'loss'} of "
                      f"{fmt_money(abs(t['cash']['operating_profit']), s)} "
                      f"({fmt_pct(t['cash']['operating_margin'])})." if t["basis"] == "accrual" else "")
         ins.append({"finding": f"Operating {profit_word} of {fmt_money(abs(t['operating_profit']), s)} on revenue of "
@@ -795,10 +940,19 @@ class FinancialDataAnalystAgent(Agent):
                     "how": "Operating revenue - operating expenses; margin = operating profit / operating revenue. "
                            "Other income (interest, refunds, write-backs), investing (capex, deposits), financing "
                            "and transfers are excluded."})
+        cg = (d.get("pnl") or {}).get("cost_of_goods")
+        if cg:
+            ins.append({"finding": f"Gross profit is {fmt_money(cg['gross_profit'], s)} "
+                                   f"({fmt_pct(cg['gross_margin'])} of revenue); stock at cost is "
+                                   f"{fmt_money(cg['closing_stock'], s)}, about {cg['stock_days']} days of sales.",
+                        "how": "Cost of goods sold = opening stock + supplier bills before tax - closing stock."})
+        for x in d["cross_checks"]:
+            ins.append({"finding": f"[{x['severity'].upper()}] {x['title']}: {x['detail']}",
+                        "how": "Compared " + ", ".join(x["files"]) + "."})
         rc = d.get("receivables")
         if rc:
-            ins.append({"finding": f"{fmt_money(rc['overdue_total'], s)} of invoices are overdue "
-                                   f"({fmt_pct(rc['overdue_share_of_monthly_revenue'])} of monthly revenue); customers "
+            ins.append({"finding": f"{fmt_money(rc['overdue_total'], s)}{rc['tax']} of invoices are overdue "
+                                   f"({fmt_pct(rc['overdue_share_of_monthly_revenue'])} of {rc['monthly_revenue_label']}); customers "
                                    f"take {rc['collection']['average_days_to_collect']} days on average to pay; "
                                    f"{len(rc['stopped_paying'])} customer(s) appear to have stopped paying.",
                         "how": "Invoices linked to ledger receipts by reference; ageing by days past the due date at "
@@ -814,6 +968,13 @@ class FinancialDataAnalystAgent(Agent):
                                    f"(R² {rv['r_squared']}).",
                         "how": "CMGR compares the average of the first 3 and last 3 full months; slope is an OLS "
                                "line fitted to monthly revenue."})
+        ly = rv.get("same_period_last_year")
+        if ly:
+            ins.append({"finding": f"Against the same 3 months last year, revenue is {fmt_pct(ly['change'], 1, True)}"
+                                   + (f" and operating costs {fmt_pct(le['change'], 1, True)}"
+                                      if (le := tr["expenses"].get("same_period_last_year")) else "")
+                                   + ". This comparison leaves out the season.",
+                        "how": "Average of the last 3 full months / the same 3 months a year earlier."})
         ex = tr["expenses"]
         if ex["cmgr"] is not None and rv["cmgr"] is not None:
             gap = ex["cmgr"] - rv["cmgr"]
@@ -826,13 +987,25 @@ class FinancialDataAnalystAgent(Agent):
             ins.append({"finding": f"Largest cost: {top['category']} at {fmt_money(top['total'], s)} "
                                    f"({fmt_pct(top['share_of_expenses'])} of expenses).",
                         "how": "Expense transactions grouped by category."})
-            movers = [c for c in d["expense_categories"] if c["recent_change"] is not None
+            movers = [c for c in d["expense_categories"] if c["recent_change"] is not None and not c["seasonal"]
                       and c["recent_change"] > 0.25 and (c["recent_3m_avg"] or 0) > 0.02 * (t["avg_monthly_expenses"] or 0)]
             for c in movers[:3]:
                 ins.append({"finding": f"{c['category']} spend rose {fmt_pct(c['recent_change'], 0, True)}: "
                                        f"{fmt_money(c['recent_3m_avg'], s)}/month in the last 3 months vs "
-                                       f"{fmt_money(c['prior_3m_avg'], s)} before.",
-                            "how": "Average of the last 3 full months vs the 3 months before them."})
+                                       f"{fmt_money(c['prior_3m_avg'], s)} before"
+                                       + (f", and {fmt_pct(ly['change'], 0, True)} on the same months last year"
+                                          if (ly := c["same_period_last_year"]) else "") + ".",
+                            "how": "Average of the last 3 full months vs the 3 months before them"
+                                   + (" and the same 3 months last year." if ly else "; the history is too short to "
+                                      "compare with last year.")})
+            usual = [c for c in d["expense_categories"] if c["seasonal"] and c["recent_change"] > 0.25
+                     and (c["recent_3m_avg"] or 0) > 0.02 * (t["avg_monthly_expenses"] or 0)]
+            if usual:
+                ins.append({"finding": "Seasonal cost rises, as in the same months last year: "
+                                       + "; ".join(f"{c['category']} {fmt_pct(c['recent_change'], 0, True)} (last year "
+                                                   f"{fmt_pct(c['same_period_last_year']['change_last_year'], 0, True)})"
+                                                   for c in usual[:5]) + ".",
+                            "how": "Last 3 full months vs the 3 before, this year and last year."})
         cu = d["customers"]
         if cu["top_customer"] is not None and cu["distinct_customers"] > 1:
             chan = (f" Sales channels ({', '.join(c['name'] for c in cu['channels'])}: "
@@ -854,13 +1027,13 @@ class FinancialDataAnalystAgent(Agent):
                         "how": "Candidates: size outliers against the payee's own payments (customers only against "
                                "their own history), duplicates (checked against later refunds) and large "
                                "unclassified items. Severity counts independent signals: size outlier, new payee, "
-                               "round amount, weekend, vague description."})
+                               "round amount, weekend or holiday, vague description."})
         for x in (d.get("revenue_drops") or [])[:3]:
-            ins.append({"finding": f"{x['stream']} fell {fmt_pct(x['change_pct'], 1, True)} in "
+            ins.append({"finding": f"{x['name']} fell {fmt_pct(x['change_pct'], 1, True)} in "
                                    f"{month_label(x['month'])} ({fmt_money(x['change'], s)}; a typical month moves "
                                    f"{fmt_pct(x['typical_change_pct'], 1, True)}): {x['explanation']}.",
-                        "how": "Robust z-score of the stream's month-on-month change against its other months; "
-                               "the change is split by payer into churned customers, smaller payments, channels "
+                        "how": "Every stream and channel is tested against its own month-on-month changes and against "
+                               "its previous 3 months relative to the rest of the business; the change is split by payer into churned customers, smaller payments, channels "
                                "and growth elsewhere."})
         cl = d.get("customer_losses")
         if cl and cl.get("churn_months_flagged"):
@@ -892,8 +1065,15 @@ class FinancialDataAnalystAgent(Agent):
                              t["revenue"], tol=1.0),
             self.check_close("monthly expenses reconcile to total", sum(m["expenses"] for m in d["monthly"]),
                              t["expenses"], tol=1.0),
-            self.check_close("expense categories reconcile to cash expenses",
-                             sum(c["total"] for c in d["expense_categories"]), t["cash"]["expenses"], tol=1.0),
+            self.check_close(f"expense categories reconcile to {'reported' if d.get('pnl') else 'cash'} expenses",
+                             sum(c["total"] for c in d["expense_categories"]),
+                             t["expenses"] if d.get("pnl") else t["cash"]["expenses"], tol=1.0),
+            *([self.check_close("revenue streams reconcile to reported revenue",
+                                sum(x["total"] for x in d["revenue_streams"]), t["revenue"], tol=1.0),
+               self.check_close("cost of goods sold = opening stock + purchases - closing stock",
+                                (cg := d["pnl"]["cost_of_goods"])["opening_stock"] + cg["purchases"]
+                                - cg["closing_stock"], cg["cost_of_goods_sold"], tol=1.0)]
+              if d.get("pnl") and d["pnl"]["cost_of_goods"] else []),
             self.check_close("operating profit = operating revenue - operating expenses", t["revenue"] - t["expenses"], t["operating_profit"],
                              tol=0.05),
             self.check_true("monthly table covers every month", len(d["monthly"]) == len(ctx.months),
@@ -917,9 +1097,9 @@ class FinancialDataAnalystAgent(Agent):
         av, co = rc["accrual_vs_cash"], rc["collection"]
         L = [heading, "",
              f"From `{rc['file']}` ({rc['documents']} invoices, linked to the cash ledger by reference). Position at "
-             f"{rc['as_of']}: **{fmt_money(rc['outstanding_total'], s)} outstanding, of which "
+             f"{rc['as_of']}: **{fmt_money(rc['outstanding_total'], s)} outstanding{rc['tax']}, of which "
              f"{fmt_money(rc['overdue_total'], s)} is overdue** "
-             f"({fmt_pct(rc['overdue_share_of_monthly_revenue'])} of monthly operating revenue of "
+             f"({fmt_pct(rc['overdue_share_of_monthly_revenue'])} of average {rc['monthly_revenue_label']} of "
              f"{fmt_money(rc['monthly_revenue_reference'], s)}).", ""]
         if rc.get("triggers"):
             fired = [t for t in rc["triggers"] if t["fired"]]
@@ -933,13 +1113,13 @@ class FinancialDataAnalystAgent(Agent):
             L += [f"**Receivables risk ({rc['risk']['severity'].upper()}):** overdue invoices exceed "
                   f"{fmt_pct(rc['overdue_risk_threshold'], 0)} of monthly operating revenue.", ""]
         L += ["**Ageing** (days past the due date)", "",
-              md_table(["Bucket", "Invoices", "Amount"],
+              md_table(["Bucket", "Invoices", f"Amount{rc['tax']}"],
                        [(a["bucket"] + ("" if a["bucket"] == "Not yet due" else " days"), a["documents"],
                          fmt_money(a["amount"], s)) for a in rc["ageing"]]
                        + [("**Total outstanding**", sum(a["documents"] for a in rc["ageing"]),
                            f"**{fmt_money(rc['outstanding_total'], s)}**")], "lrr"), "",
               "**Top overdue customers**", "",
-              md_table(["Customer", "Overdue", "Invoices", "Oldest (days past due)", "Last payment"],
+              md_table(["Customer", f"Overdue{rc['tax']}", "Invoices", "Oldest (days past due)", "Last payment"],
                        [(r["party"], fmt_money(r["overdue"], s), r["documents_overdue"], r["oldest_days_past_due"],
                          r["last_payment"] or "never") for r in rc["top_overdue"]] or [("(none)", "", "", "", "")],
                        "lrrrl"), "",
@@ -950,7 +1130,7 @@ class FinancialDataAnalystAgent(Agent):
               f"{co['average_days_late_when_late']} days late.", ""]
         if rc["stopped_paying"]:
             L += [f"**Customers who have stopped paying** ({rc['stopped_paying_rule']}):", "",
-                  md_table(["Customer", "Overdue", "Last payment", "Days since"],
+                  md_table(["Customer", f"Overdue{rc['tax']}", "Last payment", "Days since"],
                            [(r["party"], fmt_money(r["overdue"], s), r["last_payment"] or "never",
                              r["days_since_last_payment"] if r["days_since_last_payment"] is not None else "-")
                             for r in rc["stopped_paying"]], "lrlr"), ""]
@@ -963,14 +1143,14 @@ class FinancialDataAnalystAgent(Agent):
                   + (f". {', '.join(both)} also stopped paying: listed on both lists, money counted once, under "
                      "stopped paying" if both else "") + ":", "",
                   md_table(["Customer", "Paid invoices", "Median days late", "Median days to pay", "Paid late",
-                            "Cash tied up"],
+                            f"Cash tied up{rc['tax']}"],
                            [(r["party"], r["documents_paid"], r["median_days_late"], r["median_days_to_pay"],
                              fmt_pct(r["share_paid_late"], 0),
                              "counted under stopped paying" if r["stopped_paying"]
                              else fmt_money(r["cash_tied_up"], s) if r["active"] else "no longer invoiced")
                             for r in pb["chronic_late_payers"]], "lrrrrr"), ""]
         L += ["**Accrual vs cash revenue**", "",
-              md_table(["", "Amount"], [
+              md_table(["", f"Amount{rc['tax']}"], [
                   ("Invoiced in the period (accrual)", fmt_money(av["documented_accrual"], s)),
                   ("+ Revenue with no invoice (same on both bases)", fmt_money(av["undocumented_same_both_bases"], s)),
                   ("**= Accrual revenue**", f"**{fmt_money(av['accrual_total'], s)}**"),
@@ -992,13 +1172,90 @@ class FinancialDataAnalystAgent(Agent):
                   f"{x['paid_per_ledger']} paid invoices.*", ""]
         return L
 
+    @staticmethod
+    def render_cross_checks(items: list[dict], s: str, heading: str = "## Findings from comparing the files") -> list[str]:
+        if not items:
+            return []
+        return [heading, "",
+                md_table(["Severity", "Finding", "Amount", "Detail", "What to do", "Files compared"],
+                         [(x["severity"].upper(), x["title"], fmt_money(x["amount"], s), x["detail"], x["action"],
+                           ", ".join(x["files"])) for x in items], "llrlll"), ""]
+
+    @staticmethod
+    def render_payables(pb: dict | None, s: str, heading: str = "## Payables") -> list[str]:
+        """Unpaid supplier bills; shared with the CFO report."""
+        if not pb:
+            return []
+        co = pb["collection"]
+        return [heading, "",
+                f"From `{pb['file']}` ({pb['documents']} bills, linked to the cash ledger by bill number). Position at "
+                f"{pb['as_of']}: **{fmt_money(pb['outstanding_total'], s)} owed to suppliers{pb.get('tax', '')}, of which "
+                f"{fmt_money(pb['overdue_total'], s)} is overdue**. Bills were paid "
+                f"{co['average_days_to_collect']} days after issue on average (last 6 months "
+                f"{co['average_days_to_collect_last_6m']}).", "",
+                md_table(["Supplier", f"Overdue{pb.get('tax', '')}", "Bills", "Oldest (days past due)"],
+                         [(r["party"], fmt_money(r["overdue"], s), r["documents_overdue"], r["oldest_days_past_due"])
+                          for r in pb["top_overdue"]] or [("(none)", "", "", "")], "lrrr"), ""]
+
+    @staticmethod
+    def render_working_capital(rows: list[dict], s: str, heading: str = "## Working capital") -> list[str]:
+        """Receivable, stock and payable days against their usual level for the time of year; shared with the CFO report."""
+        if not rows:
+            return []
+        return [heading, "",
+                md_table(["Item", month_label(rows[0]["month"]), "Usual", "Normal range", "Result", "Money outside the usual level",
+                          "Compared with"],
+                         [(f"{x['metric'].capitalize()} days", f"{x['days']:.0f}", f"{x['usual_days']:.0f}",
+                           f"{x['normal_range'][0]:.0f} to {x['normal_range'][1]:.0f}",
+                           "normal" if x["state"] == "normal" else f"**{x['state']} normal**",
+                           f"{fmt_money(x['amount_outside_usual'], s)}{x['tax']}" if x["state"] != "normal" else "-", x["compared_with"])
+                          for x in rows], "lrrrlrl"), "",
+                "Days = balance at the end of the month / the last 3 months of "
+                + ", ".join(f"{x['of']} ({x['metric']})" for x in rows) + " x the days in them.", ""]
+
+    @staticmethod
+    def render_pnl(d: dict, s: str, heading: str = "## Profit and loss") -> list[str]:
+        """Profit and loss rebuilt from all files: streams, cost of goods, other costs, interest and tax."""
+        p = d.get("pnl")
+        if not p:
+            return []
+        t, cg, below = d["totals"], p["cost_of_goods"], p["below_operating_profit"]
+        tax = t["reporting_tax"].replace(" excl. ", "") or "sales tax"
+        rows = [(f"Revenue: {x['category']}", fmt_money(x["total"], s), fmt_pct(x["share"])) for x in d["revenue_streams"]]
+        rows.append(("**Revenue**", f"**{fmt_money(t['revenue'], s)}**", "100.0%"))
+        first = [c for c in d["expense_categories"] if c["category"] == "Cost of goods sold"]
+        rest = [c for c in d["expense_categories"] if c not in first]
+        rows += [(c["category"], fmt_money(-c["total"], s), fmt_pct(c["share_of_revenue"])) for c in first]
+        if cg:
+            rows.append(("**Gross profit**", f"**{fmt_money(cg['gross_profit'], s)}**", fmt_pct(cg["gross_margin"])))
+        rows += [(c["category"], fmt_money(-c["total"], s), fmt_pct(c["share_of_revenue"])) for c in rest]
+        rows.append(("**Operating profit**", f"**{fmt_money(t['operating_profit'], s)}**", fmt_pct(t["operating_margin"])))
+        for k, name in (("bank_interest_paid", "Bank interest"), ("loan_interest", "Loan interest (from the schedule)"),
+                        ("income_tax_paid", "Income tax paid")):
+            if below[k]:
+                rows.append((name, fmt_money(-below[k], s), fmt_pct(safe_div(below[k], t["revenue"]))))
+        rows.append(("**Profit after interest and tax**", f"**{fmt_money(below['profit_after_interest_and_tax'], s)}**",
+                     fmt_pct(safe_div(below["profit_after_interest_and_tax"], t["revenue"]))))
+        L = [heading, "", f"Built from {', '.join(p['files'])} and the cash ledger; {p['basis_label']}. {first_upper(tax)} paid "
+             f"over ({fmt_money(p['sales_tax_paid_excluded'], s)}) is not a cost. Result is {below['note']}.", "",
+             md_table(["Line", f"Amount{t['reporting_tax']}", "% of revenue"], rows, "lrr"), ""]
+        L += [f"*Note: {n}*" for n in p["notes"]] + ([""] if p["notes"] else [])
+        u = p["unlabelled"]
+        if u["suggestions"]:
+            L += [f"**Still to label:** {len(u['suggestions'])} row(s) have a likely label with too little evidence to "
+                  "apply: " + "; ".join(f"{x['date']} {x['description']} ({fmt_money(x['amount'], s)}) - "
+                                        f"{x['suggested_category']}, {x['same_label_rows']} matching row(s)"
+                                        for x in u["suggestions"][:5])
+                  + f". Accepting them changes operating profit by {fmt_money(u['operating_profit_effect'], s)}.", ""]
+        return L
+
     def _render_receivables(self, rc, s):
         return self.render_receivables(rc, s)
 
     @staticmethod
-    def render_unusual(anomalies: list[dict], s: str, n: int = 10) -> list[str]:
+    def render_unusual(anomalies: list[dict], s: str, n: int = 10, tax: str = "") -> list[str]:
         """Top-n unusual transactions table; shared with the CFO report."""
-        return [md_table(["#", "Date", "Description", "Amount", "Severity", "Signals", "Reason"],
+        return [md_table(["#", "Date", "Description", f"Amount{tax}", "Severity", "Signals", "Reason"],
                          [(i, a["date"], a["description"][:48], fmt_money(a["amount"], s), a["severity"].upper(),
                            f"{a.get('signal_count', 0)}/{len(SIGNALS)}"
                            + (": " + ", ".join(a["signals"]) if a.get("signals") else "")
@@ -1010,28 +1267,23 @@ class FinancialDataAnalystAgent(Agent):
                              seasonal: list[dict] | None = None) -> list[str]:
         """Month-on-month drops per revenue stream with the customers / channels behind them; shared with the
         CFO report."""
-        tail = ([f"Not flagged - the same month last year fell too (seasonal): "
+        tail = (["Not flagged: "
                  + "; ".join(f"{x['stream']} {month_label(x['month'])} {fmt_pct(x['change_pct'], 1, True)} "
                              f"({x['why']})" for x in seasonal), ""] if seasonal else [])
         if not drops:
-            return [heading, "", "No revenue stream had an unusual month-on-month drop.", "", *tail]
+            return [heading, "", "No revenue stream or channel had an unusual drop.", "", *tail]
         L = [heading, "", f"Basis: {drops[0]['basis']}.", "",
-             md_table(["Stream", "Month", "Change", "Typical month", "Same month last year", "Robust z", "Severity",
-                       "Linked to"],
-                      [(x["stream"], month_label(x["month"]),
+             md_table(["Stream / channel", "Month", "Change", "Below usual by", "Recovered", "Typical month",
+                       "Same month last year", "Robust z", "Found by", "Severity", "What moved"],
+                      [(x["name"], month_label(x["month"]),
                         f"{fmt_money(x['change'], s)} ({fmt_pct(x['change_pct'], 1, True)})",
+                        fmt_money(x["shortfall"], s), month_label(x["recovered"]) if x["recovered"] else "not yet",
                         fmt_pct(x["typical_change_pct"], 1, True),
                         (f"{fmt_pct(x['same_month_last_year']['change_pct'], 1, True)} "
                          f"({month_label(x['same_month_last_year']['month'])})")
                         if x.get("same_month_last_year") else "no data",
-                        x["robust_z"], x["severity"].upper(), x["explanation"]) for x in drops], "llrrrrll"), ""]
-        for x in drops:
-            if x["churned"]:
-                L += [f"**{x['stream']}, {month_label(x['month'])} - customers who churned**", "",
-                      md_table(["Customer", f"{month_label(x['previous_month'])}", "Resumed"],
-                               [(c["customer"], fmt_money(c["previous"], s),
-                                 month_label(c["resumed"]) if c["resumed"] else "not by period end")
-                                for c in x["churned"]], "lrl"), ""]
+                        x["robust_z"], ", ".join(x["found_by"]), x["severity"].upper(), x["explanation"]) for x in drops],
+                      "llrrlrrrlll"), ""]
         return L + tail
 
     @staticmethod
@@ -1092,12 +1344,15 @@ class FinancialDataAnalystAgent(Agent):
              "## Headline figures", "",
              f"Reporting basis for profit, margin and growth: **{t['basis_label']}**. Cash flow, burn and runway "
              "are always on a cash basis.", "",
-             md_table(["Metric", "Reporting basis", "Cash basis", "How it is calculated"], [
+             md_table(["Metric", f"Reporting basis{ctx.rep}", f"Cash basis{ctx.incl}", "How it is calculated"], [
                  ("Operating revenue", fmt_money(t["revenue"], s), fmt_money(t["cash"]["revenue"], s),
+                  f"Invoices, orders and settlements{ctx.rep} / operating_revenue receipts{ctx.incl} (cash)"
+                  if d.get("pnl") else
                   "Invoices on their issue date (accrual) / operating_revenue receipts (cash)"
                   if t["basis"] == "accrual" else "Sum of operating_revenue entries"),
                  ("Operating expenses", fmt_money(t["expenses"], s), fmt_money(t["cash"]["expenses"], s),
-                  "Sum of operating_expense entries"),
+                  f"Cost of goods sold + other operating costs{ctx.rep} / all operating payments{ctx.incl} (cash)"
+                  if d.get("pnl") else "Sum of operating_expense entries"),
                  ("**Operating profit / (loss)**", f"**{fmt_money(t['operating_profit'], s)}**",
                   fmt_money(t["cash"]["operating_profit"], s), "Operating revenue - operating expenses"),
                  ("Operating margin", fmt_pct(t["operating_margin"]), fmt_pct(t["cash"]["operating_margin"]),
@@ -1109,13 +1364,15 @@ class FinancialDataAnalystAgent(Agent):
                  ("Avg monthly revenue", fmt_money(t["avg_monthly_revenue"], s), "", "Mean over full months"),
                  ("Avg monthly expenses", fmt_money(t["avg_monthly_expenses"], s), "", "Mean over full months"),
              ], "lrrl"), "",
-             *self._render_receivables(d["receivables"], s),
+             *self.render_pnl(d, s), *self.render_cross_checks(d["cross_checks"], s),
+             *self._render_receivables(d["receivables"], s), *self.render_payables(d["payables"], s),
+             *self.render_working_capital(d["working_capital"], s),
              "## Key insights", ""]
         for i in d["insights"]:
             L.append(f"- **{i['finding']}**  \n  *How:* {i['how']}")
         L += ["", "## Monthly trend", "",
-              md_table(["Month", "Operating revenue", "Operating expenses", "Operating profit", "Margin",
-                        "Rev. growth", "Revenue (cash)", "Op. profit (cash)", "Other income"],
+              md_table(["Month", f"Operating revenue{ctx.rep}", f"Operating expenses{ctx.rep}", "Operating profit", "Margin",
+                        "Rev. growth", f"Revenue (cash{ctx.incl})", f"Op. profit (cash{ctx.incl})", "Other income"],
                        [(month_label(m["month"]) + (" (partial)" if m["partial"] else ""),
                          fmt_money(m["revenue"], s), fmt_money(m["expenses"], s), fmt_money(m["operating_profit"], s),
                          fmt_pct(m["operating_margin"]), fmt_pct(m["revenue_growth"], 1, True),
@@ -1127,22 +1384,24 @@ class FinancialDataAnalystAgent(Agent):
                          fmt_pct(v["cmgr"], 1, True), v["r_squared"] if v["r_squared"] is not None else "n/a",
                          fmt_pct(v["recent_change"], 1, True)) for k, v in d["trends"].items()]), "",
               "## Expense categories", "",
-              md_table(["Category", "Total", "% of expenses", "% of revenue", "Avg / month", "Last 3m vs prior",
-                        "Txns"],
+              md_table(["Category", f"Total{ctx.rep}", "% of expenses", "% of revenue", "Avg / month", "Last 3m vs prior",
+                        "Same months last year", "Txns"],
                        [(c["category"], fmt_money(c["total"], s), fmt_pct(c["share_of_expenses"]),
                          fmt_pct(c["share_of_revenue"]), fmt_money(c["avg_monthly"], s),
-                         fmt_pct(c["recent_change"], 0, True), c["transactions"]) for c in d["expense_categories"]]),
+                         fmt_pct(c["recent_change"], 0, True),
+                         fmt_pct((c["same_period_last_year"] or {}).get("change"), 0, True), c["transactions"])
+                        for c in d["expense_categories"]]),
               "", "## Revenue", "",
-              md_table(["Stream", "Total", "Share"], [(r["category"], fmt_money(r["total"], s), fmt_pct(r["share"]))
+              md_table(["Stream", f"Total{ctx.rep}", "Share"], [(r["category"], fmt_money(r["total"], s), fmt_pct(r["share"]))
                                                       for r in d["revenue_streams"]]), "",
               f"Top customers (grouped by {d['customers']['basis']}, {d['customers']['distinct_customers']} "
-              f"customers; share of all operating revenue receipts):", "",
-              md_table(["Customer", "Revenue", "Share"],
+              f"customers; share of {d['customers']['share_denominator']}):", "",
+              md_table(["Customer", f"Revenue{ctx.rep}", "Share"],
                        [(c["name"], fmt_money(c["total"], s), fmt_pct(c["share"]))
                         for c in d["customers"]["top"]]), "",
               *(["Sales channels (collect from many customers, so not counted as a customer in the concentration "
                  "test):", "",
-                 md_table(["Channel", "Revenue", "Share", "Why it is a channel"],
+                 md_table(["Channel", f"Revenue{ctx.rep}", "Share", "Why it is a channel"],
                           [(c["name"], fmt_money(c["total"], s), fmt_pct(c["share"]), c["why"])
                            for c in d["customers"]["channels"]], "lrrl"), ""]
                 if d["customers"]["channels"] else []),
@@ -1166,7 +1425,7 @@ class FinancialDataAnalystAgent(Agent):
             L += [f"{len(n)} flagged: {sum(a['severity'] == 'high' for a in n)} high, "
                   f"{sum(a['severity'] == 'medium' for a in n)} medium, {sum(a['severity'] == 'low' for a in n)} low. "
                   "Top 10 by severity, then amount:", "",
-                  *self.render_unusual(n, s), ""]
+                  *self.render_unusual(n, s, tax=ctx.incl), ""]
             if len(n) > 10:
                 L.append(f"*{len(n) - 10} more in output/data/financial_summary.json.*")
         else:
@@ -1180,12 +1439,15 @@ class FinancialDataAnalystAgent(Agent):
                             for c in cl[:10]], "llrl")]
         L += ["", *self.render_cost_changes(d.get("recurring_cost_changes") or [], s)]
         cfg = ctx.config
+        cal = cfg.calendar().summary()
         L += ["", "## Method notes", "",
               f"- Profit, margin and growth: {d['totals']['basis_label']}. Cash flow, burn and runway are always "
               "cash basis. Deferred revenue and depreciation are not modelled.",
               "- Severity of unusual transactions = the number of independent warning signs: size outlier, new "
               f"payee (first seen after the first {NEW_PAYEE_GRACE_DAYS} days), round amount (a multiple of "
-              f"{fmt_money(cfg.round_amount_min, s)} or more; the same rule for every payee), weekend date, vague "
+              f"{fmt_money(cfg.round_amount_min, s)} or more; the same rule for every payee), a date on a day off (weekend: "
+              f"{', '.join(cal['weekend_days'])}, {cal['weekend_source']}; holidays: {cal['holidays']}, "
+              f"{cal['holiday_source']}), vague "
               "description (placeholder words such as misc / sundry, or no informative words and no reference). Two "
               f"or more = HIGH, one = MEDIUM, none = LOW; one extreme size outlier (robust z above "
               f"{cfg.extreme_z_threshold:g}) is HIGH on its own; round amounts do not count in categories where they "
@@ -1207,12 +1469,14 @@ class FinancialDataAnalystAgent(Agent):
               f"never used), flagged above {cfg.anomaly_z_threshold} and {MIN_DEVIATION:.0%}+ above their median; "
               f"a payment within {MIN_DEVIATION:.0%} of the one just before it continues that level; at least "
               f"{PAYEE_HISTORY_MIN} earlier payments are needed. A payee's first payment is compared with the "
-              "earlier payments in its category instead. With 12+ months of the payee's history, a payment within "
-              f"{fmt_pct(SAME_MONTH_TOLERANCE, 0, True)} of what the same payee was paid in the same month last year "
-              "(scaled by any recurring cost change recorded since) is expected and not flagged. Incoming money is only compared with the same customer's own payments; sales channels are "
+              "earlier payments in its category instead. With 12+ months of history, a payment or receipt within "
+              f"{fmt_pct(SAME_MONTH_TOLERANCE, 0, True)} of the same party's amount in the same month last year, or one "
+              "month either side of it (scaled by any recurring cost change recorded since), is expected and not flagged. Incoming money is only compared with the same customer's own payments; sales channels are "
               "not tested.",
-              f"- Revenue anomalies: robust z-score of each stream's month-on-month % change against its other "
-              f"months (full months only), a drop at or below -{cfg.revenue_drop_z_threshold}. HIGH when the drop is "
+              f"- Revenue anomalies, for every stream and channel: robust z-score of the month-on-month % change "
+              f"against its other months, at or below -{cfg.revenue_drop_z_threshold}; or {cfg.stream_drop_share:.0%}+ "
+              "below the median of the previous 3 months while the rest of the business was not. Customer churn is "
+              "a separate test. HIGH when the drop is "
               f"{REVENUE_DROP_HIGH_SHARE:.0%}+ of the previous month's total operating revenue. Churned = revenue "
               "in the previous month and none in the drop month.",
               f"- One-off test: a single payment above {ctx.config.large_txn_share:.0%} of its month's expenses in "

@@ -119,7 +119,11 @@ class PaymentsRankingForecastTest(unittest.TestCase):
     def test_recommendations_rank_by_evidence_impact_times_confidence(self) -> None:
         recs = self.st["recommendations"]
         order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-        keys = [(order[r["priority"]], -r["score"]) for r in recs]
+        sev = {r["risk"]: order[r["severity"]] for r in self.st["risks"]}
+        measured = [r for r in recs if r["evidence_impact"] and r["fired_risks"]]
+        self.assertIn(recs[0], measured)                # first: the measured answer to the most severe risk
+        self.assertEqual(min(sev[x] for x in recs[0]["fired_risks"]), min(sev[x] for r in measured for x in r["fired_risks"]))
+        keys = [(order[r["priority"]], -r["score"]) for r in recs[1:]]
         self.assertEqual(keys, sorted(keys))
         for r in recs:
             self.assertAlmostEqual(r["score"], (r["evidence_impact"] or 0) * r["confidence"], places=1)

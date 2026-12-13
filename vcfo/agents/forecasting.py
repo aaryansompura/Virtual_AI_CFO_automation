@@ -9,12 +9,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ..classification import OPERATING_REVENUE, OPEX
+from ..classification import FINANCING, OPERATING_REVENUE, OPEX
 from ..forecasting_models import Z80, forecast_series, model_forecast, model_names
-from ..utils import fmt_money, fmt_pct, r2, safe_div, write_json
+from ..utils import fmt_money, fmt_pct, month_label, r2, safe_div, write_json
 from .base import Agent, Check, PipelineContext
 
 
+PLAN_METHOD = "commitments_then_trend" # dated commitments first, then the trend (vcfo/cash_commitments.py)
 INVOICE_METHOD = "invoice_receipts"   # receipts from issued invoices + new invoicing + revenue with no invoice
 ROLLING_MIN_TRAIN = 13                # months of history before a rolling origin (seasonal models need 13)
 ROLLING_MIN_PERIODS = 6               # rolling test periods needed in each horizon band
@@ -43,22 +44,40 @@ class FinancialForecastingAgent(Agent):
         last = ctx.months[-1]
         fmonths = [str(last + i) for i in range(1, h + 1)]
         cash0 = float(ctx.results["cash_flow"]["current_cash"])
+        floor = float(ctx.results["cash_flow"]["funding"]["floor"])      # 0, or -(overdraft limit)
+        commitments = self._commitments(ctx, full, fmonths)
+        fin = np.array([x["total"] for x in commitments["by_month"]])
         # revenue: every method scored on a rolling-origin backtest; the best for months 1-3 and for months
         # 4-12 are chosen separately. Receipts from invoices already issued are always reported as their own line.
         recv = (ctx.documents or {}).get("receivables")
         sel = self._select_revenue(recv, rev_hist, full, h, fmonths, start_month, ef, cash0)
         rf, selection, receipts = sel["rf"], sel["selection"], sel["receipts"]
         ch = selection["chosen"]
+        # with dated commitments on file, cash is built from them first and the trend is added on top
+        plan = self._plan_paths((ctx.documents or {}).get("cash_plan"), rf, ef, h)
+        if plan:
+            rf, ef, fin, selection = plan["rf"], plan["ef"], plan["fin"], None
+            ch = {"months_1_3": PLAN_METHOD, "months_4_12": PLAN_METHOD}
+            for i, row in enumerate(commitments["by_month"]):
+                row["total"] = r2(fin[i])
+            commitments["next_12m"] = r2(float(fin[:12].sum()))
 
         profit = rf["forecast"] - ef["forecast"]
-        cash_path = cash0 + np.cumsum(profit)
+        cash_path = cash0 + np.cumsum(profit - fin)
         # scenario paths use the 80% bounds (downside: low revenue + high costs)
-        down_profit = rf["lower80"] - ef["upper80"]
-        up_profit = rf["upper80"] - ef["lower80"]
-        down_cash = cash0 + np.cumsum(down_profit)
-        up_cash = cash0 + np.cumsum(up_profit)
+        # (with a cash plan only its trend part: a late commitment moves between months, it is not lost)
+        down_rev, up_rev = rf.get("low_path", rf["lower80"]), rf.get("high_path", rf["upper80"])
+        down_profit = down_rev - ef.get("high_path", ef["upper80"])
+        up_profit = up_rev - ef.get("low_path", ef["lower80"])
+        down_cash = cash0 + np.cumsum(down_profit - fin)
+        up_cash = cash0 + np.cumsum(up_profit - fin)
 
-        mc = self._monte_carlo(rf, ef, cash0, h, cfg.monte_carlo_paths, cfg.random_seed)
+        if plan:
+            mc = self._monte_carlo_plan(plan, rf, ef, fin, cash0, cfg.monte_carlo_paths, cfg.random_seed, floor)
+            cash_plan = self._plan_output(plan, ctx.documents["cash_plan"], cash0, floor, fmonths, cfg)
+        else:
+            mc = self._monte_carlo(rf, ef, cash0, h, cfg.monte_carlo_paths, cfg.random_seed, fin, floor)
+            cash_plan = None
 
         monthly = []
         for i, m in enumerate(fmonths):
@@ -77,10 +96,12 @@ class FinancialForecastingAgent(Agent):
                 "operating_profit": r2(profit[i]),
                 "operating_margin": r2(safe_div(profit[i], rf["forecast"][i]), 4),
                 "operating_cash_flow": r2(profit[i]),
+                "financing_payments": r2(fin[i]),
                 "cash_balance": {"base": r2(cash_path[i]), "downside": r2(down_cash[i]), "upside": r2(up_cash[i]),
                                  "p10": r2(mc["cash_p10"][i]), "p50": r2(mc["cash_p50"][i]),
                                  "p90": r2(mc["cash_p90"][i])},
                 "probability_cash_negative": r2(mc["prob_negative_by_month"][i], 4),
+                **({"plan": cash_plan["by_month"][i]} if cash_plan else {}),
             })
 
         def first(cond_arr) -> str | None:
@@ -91,9 +112,9 @@ class FinancialForecastingAgent(Agent):
         for name, p, c in [("base", profit, cash_path), ("downside", down_profit, down_cash),
                            ("upside", up_profit, up_cash)]:
             scenarios[name] = {"total_revenue": r2(float((rf["forecast"] if name == "base" else
-                                                          rf["lower80"] if name == "downside" else rf["upper80"]).sum())),
+                                                          down_rev if name == "downside" else up_rev).sum())),
                                "total_operating_profit": r2(float(p.sum())), "ending_cash": r2(float(c[-1])),
-                               "cash_negative_month": first(c < 0), "breakeven_month": first(p >= 0)}
+                               "cash_negative_month": first(c < floor), "breakeven_month": first(p >= 0)}
 
         hist_rev_avg = float(rev_hist[-3:].mean()) if len(rev_hist) else 0.0
         fc_rev_avg = float(rf["forecast"][:3].mean())
@@ -108,11 +129,23 @@ class FinancialForecastingAgent(Agent):
                 "horizon_months": h,
                 "training_months": [str(m) for m in full],
                 "starting_cash": r2(cash0),
-                "basis": "cash basis; operating cash flow = forecast revenue - forecast operating expenses; "
-                         "no new financing, capex or debt service assumed",
+                "basis": (f"cash basis, including {ctx.tax_name}: known commitments first, then the trend of new business; "
+                          "revenue = money received from sales, expenses = operating payments including the tax paid over, "
+                          "less loan instalments and recurring financing payments; no new financing or capex "
+                          "assumed") if plan else f"cash basis{ctx.incl}; operating cash flow = forecast revenue - forecast operating expenses"
+                         + (", less scheduled loan instalments and recurring financing payments; no new "
+                            "financing or capex assumed" if fin.any() else
+                            "; no new financing, capex or debt service assumed"),
+                "cash_floor": r2(floor),
+                "cash_floor_meaning": ("the overdraft limit: 'negative' below means beyond the limit" if floor else
+                                       "zero: no overdraft limit is set in company_profile.json"),
             },
+            "financing_commitments": commitments,
+            "cash_plan": cash_plan,
             "methodology": {
-                "model_selection": "Revenue: every method (moving average, linear trend, damped Holt; seasonal Holt "
+                "model_selection": ("Cash plan: " + ctx.documents["cash_plan"]["rule"] + ". Each trend uses the candidate (average, "
+                                    "damped trend, last year x growth) with the lowest rolling backtest error."
+                                    ) if plan else "Revenue: every method (moving average, linear trend, damped Holt; seasonal Holt "
                                    "and seasonal naive with 24+ months of history"
                                    + ("; invoice receipts = receipts from invoices already issued at each customer's "
                                       "median days-to-pay + new invoicing collected by the historical month-lag "
@@ -123,17 +156,21 @@ class FinancialForecastingAgent(Agent):
                 "revenue_model": {"model": rf["model"], "backtest_wape": r2(rf["backtest_wape"], 4),
                                   "candidate_scores": {k: r2(v, 4) for k, v in rf["all_scores"].items()},
                                   "rolling_test_origins": rf["holdout_months"], "residual_sigma": r2(rf["sigma"])},
-                "revenue_selection": selection,
+                **({"revenue_selection": selection} if selection else {}),
                 "expense_model": {"model": ef["model"], "backtest_wape": r2(ef["backtest_wape"], 4),
                                   "candidate_scores": {k: r2(v, 4) for k, v in ef["all_scores"].items()},
                                   "holdout_months": ef["holdout_months"], "residual_sigma": r2(ef["sigma"])},
-                "intervals": f"80% interval = forecast +/- {Z80} x sigma x sqrt(months ahead); revenue sigma = the "
+                "intervals": f"80% interval = forecast +/- {Z80} x the plan's own backtest error for months 1-3 and 4-12."
+                             if plan else f"80% interval = forecast +/- {Z80} x sigma x sqrt(months ahead); revenue sigma = the "
                              "chosen method's one-month-ahead rolling RMSE (per horizon band); expense sigma = larger "
                              "of in-sample RMSE and holdout error.",
-                "monte_carlo": f"{cfg.monte_carlo_paths} simulated paths (seed {cfg.random_seed}); revenue and "
+                "monte_carlo": f"{cfg.monte_carlo_paths} simulated paths (seed {cfg.random_seed}); the trend part varies by "
+                               "its backtest error, carried from month to month as in the backtest; a commitment can only "
+                               "slip into the next month." if plan else f"{cfg.monte_carlo_paths} simulated paths (seed {cfg.random_seed}); revenue and "
                                "expense levels follow independent random walks around the forecast with the "
-                               "model sigma; cash = starting cash + cumulative simulated profit.",
-                "confidence": self._confidence(len(full), rf["backtest_wape"], selection["uncertainty"]["flag"]),
+                               "model sigma; cash = starting cash + cumulative simulated profit"
+                               + (" - loan and owner payments" if fin.any() else "") + ".",
+                "confidence": self._confidence(len(full), rf["backtest_wape"], bool(selection and selection["uncertainty"]["flag"])),
             },
             "summary": {
                 "revenue_next_12m": r2(float(rf["forecast"][:12].sum())),
@@ -156,6 +193,104 @@ class FinancialForecastingAgent(Agent):
             "risks": risks,
             "history": {"revenue": {str(k): r2(v) for k, v in rev_hist.items()},
                         "expenses": {str(k): r2(v) for k, v in exp_hist.items()}},
+        }
+
+    # ------------------------------------------------------------------ cash plan: commitments, then trend
+    @staticmethod
+    def _plan_paths(plan: dict | None, rf: dict, ef: dict, h: int) -> dict | None:
+        if not plan:
+            return None
+
+        def total(layers, direction, section="operating", kind=None) -> np.ndarray:
+            return sum((np.array(x["amounts"]) for x in layers if x["direction"] == direction
+                        and x["section"] == section and (kind is None or x["kind"] == kind)), np.zeros(h))
+
+        base, usual, test = plan["layers"], plan["layers_usual_timing"], plan["backtest"]
+        fin = total(base, "out", "financing")
+        carry = test["error_carry_over"] if test else 0.0
+        out: dict[str, Any] = {"fin": fin, "carry": carry}
+        # a scenario is a bad (or good) year, not 12 bad months in a row: the monthly error is scaled down to what
+        # it is worth on the total, given how far one month's error carries into the next
+        gap = np.abs(np.subtract.outer(np.arange(h), np.arange(h)))
+        year = float(np.sqrt((carry ** gap).sum())) / h
+        for key, side, old in (("rf", "in", rf), ("ef", "out", ef)):
+            fc, tr = total(base, side), total(base, side, kind="trend")
+            rm = test["rmse"] if test else {}
+            near = rm.get(f"{side}_near", old["sigma"])
+            sd = np.array([near if i < 3 else rm.get(f"{side}_far", near) for i in range(h)])
+            share = np.divide(tr, fc, out=np.zeros(h), where=fc > 0)
+            trend_sd, slip_sd = sd * share, sd * (1 - share)
+            w = test["wape"] if test else {}
+            out[key] = {"model": PLAN_METHOD, "forecast": fc, "lower80": np.maximum(fc - Z80 * sd, 0),
+                        "upper80": fc + Z80 * sd, "low_path": np.maximum(fc - Z80 * trend_sd * year, 0),
+                        "high_path": fc + Z80 * trend_sd * year, "sigma": float(sd.max()), "trend_sd": trend_sd,
+                        "slip_sd": slip_sd, "backtest_wape": w.get(f"plan_{side}_overall"),
+                        "all_scores": {PLAN_METHOD: w.get(f"plan_{side}_overall"),
+                                       "trend only": w.get(f"trend_{side}_overall")},
+                        "holdout_months": len(test["origins"]) if test else 0}
+        out["usual"] = {"in": total(usual, "in"), "out": total(usual, "out"),
+                        "fin": total(usual, "out", "financing")} if usual else None
+        out["parts"] = {f"{k}_{d}": total(base, d, kind=k) for k in ("commitment", "trend") for d in ("in", "out")}
+        return out
+
+    @staticmethod
+    def _monte_carlo_plan(plan, rf, ef, fin, cash0, n, seed, floor) -> dict:
+        """Trend errors carry over from month to month; a commitment error is a payment that slips into the next
+        month, so it moves cash between two months and never creates or destroys any."""
+        rng = np.random.default_rng(seed)
+        h, phi = len(fin), plan["carry"]
+
+        def draw(x: dict) -> np.ndarray:
+            z = rng.normal(size=(n, h))
+            for i in range(1, h):
+                z[:, i] = phi * z[:, i - 1] + np.sqrt(1 - phi ** 2) * z[:, i]
+            slip = np.abs(rng.normal(size=(n, h))) * x["slip_sd"]
+            slip = np.minimum(slip, x["forecast"])
+            return np.maximum(x["forecast"] + z * x["trend_sd"] - slip + np.pad(slip, ((0, 0), (1, 0)))[:, :-1], 0)
+
+        def paths(inn: dict, out: dict, f) -> tuple[np.ndarray, np.ndarray]:
+            rev, exp = draw(inn), draw(out)
+            return rev - exp, cash0 + np.cumsum(rev - exp - f, axis=1)
+
+        profit, cash = paths(rf, ef, fin)
+        gone = np.minimum.accumulate(cash, axis=1) < floor
+        first = np.where(gone.any(axis=1), gone.argmax(axis=1) + 1, h + 1)
+        median_out = int(np.median(first))
+        usual = None
+        if plan["usual"]:
+            u = plan["usual"]
+            _, c2 = paths({**rf, "forecast": u["in"]}, {**ef, "forecast": u["out"]}, u["fin"])
+            usual = float((np.minimum.accumulate(c2, axis=1) < floor)[:, -1].mean())
+        plan["p_usual"] = usual
+        return {"cash_p10": np.percentile(cash, 10, axis=0), "cash_p50": np.percentile(cash, 50, axis=0),
+                "cash_p90": np.percentile(cash, 90, axis=0), "prob_negative_by_month": gone.mean(axis=0),
+                "median_cash_out_month_index": median_out if median_out <= h else None,
+                "prob_profitable_final": float((profit[:, -1] >= 0).mean())}
+
+    @staticmethod
+    def _plan_output(plan, src: dict, cash0: float, floor: float, fmonths: list[str], cfg) -> dict:
+        p, fin = plan["parts"], plan["fin"]
+        base = cash0 + np.cumsum(plan["rf"]["forecast"] - plan["ef"]["forecast"] - fin)
+        u = plan["usual"]
+        usual = cash0 + np.cumsum(u["in"] - u["out"] - u["fin"]) if u else None
+
+        def low(path) -> dict:
+            i = int(np.argmin(path))
+            return {"month": fmonths[i], "cash": r2(float(path[i])), "beyond_limit": r2(max(floor - float(path[i]), 0.0)),
+                    "months_beyond_limit": [m for m, v in zip(fmonths, path) if v < floor]}
+
+        return {
+            "tax_basis": src["tax_basis"], "rule": src["rule"], "layers": src["layers"],
+            "layers_usual_timing": src["layers_usual_timing"], "facts": src["facts"], "backtest": src["backtest"],
+            "by_month": [{"committed_in": r2(p["commitment_in"][i]), "committed_out": r2(p["commitment_out"][i]),
+                          "trend_in": r2(p["trend_in"][i]), "trend_out": r2(p["trend_out"][i]),
+                          "financing": r2(fin[i]), "closing_cash": r2(float(base[i])),
+                          "closing_cash_usual_supplier_delay": r2(float(usual[i])) if u else None}
+                         for i in range(len(fmonths))],
+            "lowest_if_bills_paid_when_due": low(base),
+            "lowest_at_usual_supplier_delay": low(usual) if u else None,
+            "ending_cash_usual_supplier_delay": r2(float(usual[-1])) if u else None,
+            "probability_beyond_limit_usual_supplier_delay": r2(plan["p_usual"], 4),
         }
 
     # ------------------------------------------------------------------ revenue: rolling-origin method choice
@@ -348,14 +483,40 @@ class FinancialForecastingAgent(Agent):
         return {"rf": rf, "selection": selection, "receipts": receipts}
 
     @staticmethod
-    def _monte_carlo(rf, ef, cash0, h, n, seed) -> dict:
+    def _commitments(ctx: PipelineContext, full, fmonths: list[str]) -> dict:
+        """Financing payments that continue: loan instalments still due on the schedule, and financing outflows
+        (owner drawings, interest, repayments without a schedule) made in every one of the last 3 full months, at
+        their average of those months."""
+        loan = (ctx.documents or {}).get("loan") or {}
+        tx = ctx.transactions
+        out = tx[(tx["flow"] == FINANCING) & (tx["amount"] < 0)]
+        for emi in loan.get("instalment_amounts", []):          # forecast from the schedule instead
+            out = out[(out["amount"] + emi).abs() > 1.0]
+        recent = list(full[-3:])
+        recurring = []
+        for cat, g in out.groupby("category"):
+            by = (-g.groupby("month")["amount"].sum()).reindex(recent, fill_value=0.0)
+            if len(recent) == 3 and (by > 0).all():
+                recurring.append({"category": cat, "monthly": r2(float(by.mean()))})
+        rec_total = sum(x["monthly"] for x in recurring)
+        rows = [{"month": m, "loan_instalments": r2((loan.get("future_by_month") or {}).get(m, 0.0)),
+                 "recurring": r2(rec_total)} for m in fmonths]
+        for r in rows:
+            r["total"] = r2(r["loan_instalments"] + r["recurring"])
+        return {"recurring": recurring, "by_month": rows, "loan_file": loan.get("file"),
+                "next_12m": r2(sum(r["total"] for r in rows[:12])),
+                "rule": "loan instalments from the schedule; other financing payments made in each of the last 3 "
+                        "months, at their average"}
+
+    @staticmethod
+    def _monte_carlo(rf, ef, cash0, h, n, seed, fin=0.0, floor: float = 0.0) -> dict:
         rng = np.random.default_rng(seed)
         rev_dev = np.cumsum(rng.normal(0, rf["sigma"] or 0.0, (n, h)), axis=1)
         exp_dev = np.cumsum(rng.normal(0, ef["sigma"] or 0.0, (n, h)), axis=1)
         rev = np.maximum(rf["forecast"] + rev_dev, 0)
         exp = np.maximum(ef["forecast"] + exp_dev, 0)
-        cash = cash0 + np.cumsum(rev - exp, axis=1)
-        went_negative = np.minimum.accumulate(cash, axis=1) < 0
+        cash = cash0 + np.cumsum(rev - exp - fin, axis=1)
+        went_negative = np.minimum.accumulate(cash, axis=1) < floor
         # month index (1-based) at which each path first goes negative; h + 1 = never within horizon
         first_neg = np.where(went_negative.any(axis=1), went_negative.argmax(axis=1) + 1, h + 1)
         median_out = int(np.median(first_neg))
@@ -396,24 +557,36 @@ class FinancialForecastingAgent(Agent):
                         "method": "average of the last 3 full months, held flat"})
         return out
 
+    @staticmethod
+    def _shortfall_text(ctx, mc, scen) -> str:
+        return (f"Paying every overdue and falling-due supplier bill on time takes the account "
+                f"{'beyond the overdraft limit' if getattr(ctx.config, 'credit_limit', 0) else 'below zero'} in "
+                f"{month_label(scen['base']['cash_negative_month'])}. The cash plan in section 4 of the CFO report shows the amounts and "
+                "the path if suppliers keep being paid as late as they are now.")
+
     def _risks(self, ctx, rf, ef, scen, mc, hist_rev_avg, fc_rev_avg, selection: dict | None = None) -> list[dict]:
         s = ctx.sym
         risks = []
+        out_word = ("go beyond the overdraft limit" if getattr(ctx.config, "credit_limit", 0) else "run out of cash")
+        outs_word = ("goes beyond the overdraft limit" if getattr(ctx.config, "credit_limit", 0) else "runs out of cash")
         p_neg = float(mc["prob_negative_by_month"][-1])
         if p_neg > 0.05:
             risks.append({"risk": "Cash depletion", "severity": "critical" if p_neg > 0.5 else "high" if p_neg > 0.2
                           else "medium", "metric": {"probability_cash_negative": r2(p_neg, 4)},
-                          "explanation": f"{p_neg:.0%} of simulated paths run out of cash within "
-                                         f"{ctx.config.forecast_horizon} months."})
+                          "explanation": f"{p_neg:.0%} of simulated paths {out_word} within "
+                                         f"{ctx.config.forecast_horizon} months"
+                                         + (" when supplier bills are paid on their due dates"
+                                            if rf["model"] == PLAN_METHOD else "") + "."})
         if scen["base"]["cash_negative_month"]:
             risks.append({"risk": "Base-case cash-out", "severity": "critical",
                           "metric": {"month": scen["base"]["cash_negative_month"]},
-                          "explanation": "Even the central forecast runs out of cash before the horizon ends."})
+                          "explanation": self._shortfall_text(ctx, mc, scen) if rf["model"] == PLAN_METHOD else
+                                         f"Even the central forecast {outs_word} before the horizon ends."})
         elif scen["downside"]["cash_negative_month"]:
             risks.append({"risk": "Downside cash-out", "severity": "high",
                           "metric": {"month": scen["downside"]["cash_negative_month"]},
                           "explanation": "If revenue lands at the low end and costs at the high end of the 80% "
-                                         "range, cash runs out within the horizon."})
+                                         f"range, the business {outs_word} within the horizon."})
         npm = (selection or {}).get("no_path_to_profitability")
         agree = npm["majority"] if npm and npm["methods"] else True
         if scen["base"]["breakeven_month"] is None and scen["base"]["total_operating_profit"] < 0 and agree:
@@ -454,6 +627,11 @@ class FinancialForecastingAgent(Agent):
                           "metric": {"revenue_sigma_vs_recent_avg": r2(rel_sigma, 4)},
                           "explanation": f"Monthly revenue error is about {fmt_pct(rel_sigma, 0)} of recent "
                                          "revenue, so plan around the downside scenario."})
+        if 12 <= len(ctx.full_months) < 24 and rf["model"] != PLAN_METHOD:
+            risks.append({"risk": "Seasonality not in the forecast", "severity": "low",
+                          "metric": {"full_months": len(ctx.full_months)},
+                          "explanation": f"{len(ctx.full_months)} months of history; the seasonal models need 24, so "
+                                         "festive or seasonal peaks and dips are smoothed out of the monthly path."})
         if len(ctx.full_months) < 6:
             risks.append({"risk": "Short history", "severity": "medium",
                           "metric": {"full_months": len(ctx.full_months)},
@@ -463,6 +641,7 @@ class FinancialForecastingAgent(Agent):
     def verify(self, d: dict, ctx: PipelineContext) -> list[Check]:
         mf = d["monthly_forecast"]
         h = ctx.config.forecast_horizon
+        plan_checks = self._plan_checks(d, ctx) if d.get("cash_plan") else []
         profit_ok = all(abs(m["revenue"]["forecast"] - m["expenses"]["forecast"] - m["operating_profit"]) < 0.05 for m in mf)
         bounds_ok = all(m["revenue"]["lower_80"] <= m["revenue"]["forecast"] + 0.01 <= m["revenue"]["upper_80"] + 0.02
                         and m["expenses"]["lower_80"] <= m["expenses"]["forecast"] + 0.01 <= m["expenses"]["upper_80"] + 0.02
@@ -470,7 +649,7 @@ class FinancialForecastingAgent(Agent):
         cash = d["metadata"]["starting_cash"]
         cash_ok = True
         for m in mf:
-            cash += m["operating_cash_flow"]
+            cash += m["operating_cash_flow"] - m["financing_payments"]
             cash_ok &= abs(cash - m["cash_balance"]["base"]) < 1.0
         probs = [m["probability_cash_negative"] for m in mf]
         sel = d["methodology"].get("revenue_selection") or {}
@@ -491,7 +670,7 @@ class FinancialForecastingAgent(Agent):
                             sel["uncertainty"]["flag"] == any(r["risk"] == "Forecast uncertainty"
                                                               and r["severity"] == "medium" for r in d["risks"])),
         ]
-        return [*rolling,
+        return [*rolling, *plan_checks,
             self.check_true("forecast covers the full horizon", len(mf) == h, f"{len(mf)} of {h} months"),
             self.check_true("operating profit = operating revenue - operating expenses each month", profit_ok),
             self.check_true("forecast lies inside its 80% interval", bounds_ok),
@@ -501,6 +680,27 @@ class FinancialForecastingAgent(Agent):
             self.check_true("no negative revenue/expense forecasts",
                             all(m["revenue"]["forecast"] >= 0 and m["expenses"]["forecast"] >= 0 for m in mf)),
         ]
+
+    def _plan_checks(self, d: dict, ctx: PipelineContext) -> list[Check]:
+        plan, mf, docs = d["cash_plan"], d["monthly_forecast"], ctx.documents
+        facts = plan["facts"]
+        ok = True
+        for key, field in (("layers", "closing_cash"), ("layers_usual_timing", "closing_cash_usual_supplier_delay")):
+            cash = d["metadata"]["starting_cash"]
+            for i, m in enumerate(mf) if plan[key] else ():
+                cash += sum(x["amounts"][i] * (1 if x["direction"] == "in" else -1) for x in plan[key])
+                ok &= abs(cash - m["plan"][field]) < 2.0
+                ok &= key != "layers" or abs(cash - m["cash_balance"]["base"]) < 2.0
+        out = [self.check_true("commitment and trend layers add up to the cash path", ok),
+               self.check_true("every ledger row belongs to one forecast layer", facts["rows_without_layer"] == 0)]
+        if docs.get("payables") and "payables" in facts:
+            out.append(self.check_close("open bills in the forecast = unpaid supplier bills",
+                                        facts["payables"]["scheduled"], docs["payables"]["outstanding_total"], tol=1.0))
+        if docs.get("receivables"):
+            r = facts["receivables"]
+            out.append(self.check_close("open invoices in the forecast + at risk = unpaid customer invoices",
+                                        r["expected"] + r["at_risk"], docs["receivables"]["outstanding_total"], tol=1.0))
+        return out
 
     def write(self, path: Path, data: dict, ctx: PipelineContext) -> None:
         write_json(path, data)

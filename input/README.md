@@ -70,6 +70,48 @@ ledger, and the documents give accrual revenue and the receivables analysis (age
 to collect, customers who stopped paying, accrual vs cash). Whether an invoice is paid comes from the linked
 ledger receipts; the file's own status and payment date are only cross-checked.
 
+### Other supporting files
+
+These are recognised by their columns, whatever the file is called. Their money is never added to the cash ledger.
+
+| File | Columns that identify it | Used for |
+| --- | --- | --- |
+| Orders | order ID, order date, amount, status (optional refund date) | Online revenue on the order date, returns, gateway charges |
+| Settlements | settlement / payout ID, gross, net payout, payout date (plus fee columns) | Marketplace revenue, fees, payouts received short |
+| Stock counts | month, closing stock (needs an opening stock in the profile) | Cost of goods sold, gross margin |
+| Employees | employee ID, monthly pay (optional exit date) | Pay after leaving, pay above the recorded amount |
+| Loan schedule | due date, EMI, interest, principal | Instalments due, interest, cash forecast |
+| Management report (MIS) | month plus totals | Checked against the same figures rebuilt from the other files |
+
+Ledger rows are linked to these files, and to invoices and bills, by the ID in the narration or reference, or by the
+exact amount plus the party's name. With these files the P&L is shown excluding sales tax.
+
+Optional settings that go with them (they may also sit inside a section such as `"banking"` or `"tax"`):
+
+| Key | Effect |
+| --- | --- |
+| `"credit_limit": 5000000` (or `sanctioned_od_limit`) | Overdraft limit. Cash-out then means going beyond the limit, not below zero. |
+| `"sales_tax_rate": 0.12` (or `gst_rate_on_sales`) | Takes tax out of files whose amounts include it. |
+| `"approval_limit": 50000` (or `single_payment_approval_limit`) | Finds payments split to stay just under the limit. |
+| `"opening_stock": 5500000` | Stock at cost on the period start date. |
+| `"label_pattern_min_count": 3`, `"label_pattern_min_share": 0.9` | A row with no category takes the label your other rows with the same narration carry, when at least this many rows and this share of them agree. Every label applied is listed in the validation and CFO reports. A count of 0 turns it off. |
+| `"country": "IN"` | Sets the default weekend, national holidays and tax name. If left out it is read from the address, then from the currency. |
+| `"weekend_days": ["Sunday", "2nd Saturday", "4th Saturday"]` | Weekly days off. Default: the country's usual (bank) weekend; Saturday and Sunday when the country is unknown. |
+| `"holidays": ["2025-10-21", {"date": "01-26", "name": "Republic Day"}]` | Holidays: a full date, or `MM-DD` for every year. A list here replaces the default, which holds only the country's fixed-date national holidays, so add festivals whose date moves. |
+| `"reversal_window_days": 30` | A customer receipt taken back within this many days is reported as a bounced payment. 0 turns it off. |
+| `"statutory_due_days": {"GST": 20, "advance tax": ["06-15", "09-15", "12-15", "03-15"]}` | Due day of the month, or dates, for each statutory payment; later payments are flagged. Keys such as `gst_due_day` in a `tax` section are read too. Only the payments listed here are checked. |
+| `"statutory_next_working_day": true` | A due date on a day off can be met on the next working day. |
+| `"sales_tax_name": "GST"` | What reports call the sales tax. Default: from the rate's key (`gst_rate_on_sales`, `vat_rate`), then the country. |
+| `"working_capital_tolerance": 0.2` | Receivable, stock and payable days further than this from the same month last year (or from earlier months when the history is short) are outside their normal range. |
+| `"stream_drop_share": 0.25` | A stream or sales channel is reported when it falls this far below the median of its previous 3 months and the rest of the business did not. |
+
+### Cash forecast
+
+With invoices plus at least one of bills, orders, settlements, employees or a loan schedule, cash is forecast from known
+commitments first (open invoices at each customer's payment pattern, open bills by due date, sales tax, payroll, loan),
+then the trend of new business. All its amounts include sales tax. Two closing balances are shown: bills paid when due,
+and bills paid as late as in the last 6 months. Without those files the trend models are used alone.
+
 ### Classes
 
 Every ledger entry gets exactly one class:
@@ -85,12 +127,13 @@ Every ledger entry gets exactly one class:
 
 The class comes from the sub-category, then the category label, then `chart_of_accounts`; an unrecognised
 receipt becomes `other_income` (never operating revenue) and an unrecognised payment `operating_expense`.
-Descriptions and vendor / counterparty names are never used. Whether an entry is money in or out comes only
+Vendor / counterparty names are never used, and descriptions only through the narration-pattern rule above, which
+copies labels from your own rows. Whether an entry is money in or out comes only
 from the type or debit/credit column, or the amount's sign. Add a `Sub Category` column for best results.
 
-Burn and runway are reported twice: including investing and one-off items (all non-financing cash flow), and
-excluding them (core operating burn: operating revenue minus recurring operating expenses; other income is
-not counted).
+Burn and runway are reported in up to three views. Each starts from operating revenue and adds outflows to the one
+before: recurring operating costs; plus one-off costs and investing; plus loan, interest and owner payments. Other income,
+refunds and new funding are shown beside them and never lower burn.
 
 If the input also has a cash summary with an opening balance (e.g. `cash_flow.csv`), it is compared with
 `opening_cash`; a mismatch is reported as a warning and the settings file wins.

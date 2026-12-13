@@ -13,3 +13,6 @@ input/*
 
 # Local Claude settings
 .claude/settings.local.json
+
+# Local copies of company data used for scoring
+tests/local_datasets/

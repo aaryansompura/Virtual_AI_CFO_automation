@@ -87,6 +87,19 @@ def ledger_series(tx: pd.DataFrame, months: pd.PeriodIndex, opening_cash: float 
                 s.reindex(months, fill_value=0.0)
             o = pd.Series({pd.Period(m["month"], freq="M"): m["outstanding_end"] for m in a["monthly"]})
             balances[f"{kind} outstanding at month end"] = o.reindex(months, fill_value=0.0)
+    pnl = (documents or {}).get("pnl")
+    if pnl:                                 # the profit and loss rebuilt from all files, excluding sales tax
+        rev, exp = (pd.Series({pd.Period(m["month"], freq="M"): m[k] for m in pnl["monthly"]}).reindex(months)
+                    for k in ("revenue", "expenses"))
+        flows["P&L revenue (all files, before tax)"] = rev
+        flows["P&L operating expenses"] = exp
+        flows["P&L operating profit"] = rev - exp
+        cg = pnl.get("cost_of_goods")
+        if cg:
+            cogs = pd.Series({pd.Period(m["month"], freq="M"): m["cogs"] for m in cg["monthly"]}).reindex(months)
+            flows["P&L cost of goods sold"] = cogs
+            flows["P&L gross profit"] = rev - cogs
+            flows["P&L expenses other than cost of goods"] = exp - cogs
     return flows, balances
 
 

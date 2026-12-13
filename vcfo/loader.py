@@ -30,12 +30,13 @@ ALIASES: dict[str, list[str]] = {
     "description": ["description", "memo", "narration", "narrative", "details", "particulars",
                     "transactiondescription", "transactiondetails", "note", "notes", "item"],
     "category": ["category", "account", "accountname", "glaccount", "ledger", "ledgeraccount", "class",
-                 "expensecategory", "expensetype", "costcenter", "lineitem"],
+                 "expensecategory", "expensetype", "costcenter", "lineitem", "head", "accounthead", "ledgerhead"],
     "sub_category": ["subcategory", "subcat", "subaccount", "subclass", "detailtype", "subhead", "subledger"],
     "account_code": ["accountcode", "glcode", "accountno", "accountnumber", "glaccountcode", "nominalcode",
                      "acctcode", "coacode", "ledgercode"],
     "reference_id": ["referenceid", "reference", "ref", "refno", "referenceno", "referencenumber", "invoiceid",
-                     "invoiceno", "invoicenumber", "billid", "billno", "documentid", "docid", "documentno"],
+                     "invoiceno", "invoicenumber", "billid", "billno", "documentid", "docid", "documentno",
+                     "chqrefno", "chequerefno", "chqno", "chequeno"],
     "payment_method": ["paymentmethod", "paymentmode", "method", "mode", "channel", "paymentchannel",
                        "salechannel", "saleschannel"],
     "counterparty": ["vendor", "payee", "merchant", "customer", "client", "counterparty", "supplier",
@@ -251,7 +252,7 @@ def map_columns(headers: list[object]) -> dict[str, int]:
         if i in used or not h:
             continue
         for canon, aliases in ALIASES.items():
-            if canon in mapping:
+            if canon in mapping or (h.endswith("date") and canon != "date"):   # "Value Date" is not an amount
                 continue
             if any(h.startswith(a) and len(a) >= 4 for a in aliases):
                 mapping[canon] = i

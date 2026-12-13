@@ -28,6 +28,8 @@ def payer_name(desc: str, counterparty: str) -> str:
     name = re.sub(r"\b[\w-]*\d[\w-]*\b", " ", name)
     name = re.sub(r"[-_:|/]+", " ", name)
     name = " ".join(name.split()).strip(" .,")
+    # bank narrations start with the payment rail and its direction ("IMPS DR", "NEFT CR"): not part of the name
+    name = re.sub(r"^(?:(?:neft|rtgs|imps|upi|ach|nach|ecs)\b\s*(?:(?:cr|dr)\b\s*)?)+", "", name, flags=re.I) or name
     return name[:60] or "Unknown"
 
 
@@ -189,6 +191,11 @@ def write_json(path: Path, data: Any) -> None:
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def first_upper(text: str) -> str:
+    """First letter in capitals, the rest untouched (str.capitalize would turn "GST" and "11.6 L" into lower case)."""
+    return text[:1].upper() + text[1:]
 
 
 def month_label(p: Any) -> str:

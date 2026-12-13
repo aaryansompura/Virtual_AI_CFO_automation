@@ -1,0 +1,86 @@
+{
+ "anomalies": {
+  "score": 100.0,
+  "met": 14,
+  "of": 14,
+  "data_quality": 98,
+  "expectations": {
+   "every integrity check passes": true,
+   "first recommendation answers the most severe risk, with a measured impact": true,
+   "no advice on a marketplace the company does not have": true,
+   "no overdraft talk without an overdraft": true,
+   "no owner drawings unless there are some": true,
+   "no stock advice without stock data": true,
+   "sales tax carries one name": true,
+   "only known drops of severity text: no lower-cased units": true,
+   "planted multi-sign payment is HIGH": true,
+   "ad spike found": true,
+   "yearly insurance not flagged": true,
+   "seasonal power bill not flagged": true,
+   "customer loss found as a drop": true,
+   "seasonal channel fall not flagged": true
+  }
+ },
+ "late_payers": {
+  "score": 100.0,
+  "met": 10,
+  "of": 10,
+  "data_quality": 100,
+  "expectations": {
+   "every integrity check passes": true,
+   "first recommendation answers the most severe risk, with a measured impact": true,
+   "no advice on a marketplace the company does not have": true,
+   "no overdraft talk without an overdraft": true,
+   "no owner drawings unless there are some": true,
+   "no stock advice without stock data": true,
+   "sales tax carries one name": true,
+   "only known drops of severity text: no lower-cased units": true,
+   "customer who stopped paying found": true,
+   "overdue invoices recommended": true
+  }
+ },
+ "invoices": {
+  "score": 100.0,
+  "met": 10,
+  "of": 10,
+  "data_quality": 100,
+  "expectations": {
+   "every integrity check passes": true,
+   "first recommendation answers the most severe risk, with a measured impact": true,
+   "no advice on a marketplace the company does not have": true,
+   "no overdraft talk without an overdraft": true,
+   "no owner drawings unless there are some": true,
+   "no stock advice without stock data": true,
+   "sales tax carries one name": true,
+   "only known drops of severity text: no lower-cased units": true,
+   "customer who stopped paying found": true,
+   "overdue invoices recommended": true
+  }
+ },
+ "bounced_and_late_tax": {
+  "score": 100.0,
+  "met": 18,
+  "of": 18,
+  "data_quality": 100,
+  "expectations": {
+   "every integrity check passes": true,
+   "first recommendation answers the most severe risk, with a measured impact": true,
+   "no advice on a marketplace the company does not have": true,
+   "no overdraft talk without an overdraft": true,
+   "no owner drawings unless there are some": true,
+   "no stock advice without stock data": true,
+   "sales tax carries one name": true,
+   "only known drops of severity text: no lower-cased units": true,
+   "bounced payment is a risk": true,
+   "bounced payment names the customer": true,
+   "late GST payment found": true,
+   "due date on a Sunday moves to Monday": true,
+   "due date on a national holiday moves on": true,
+   "3rd Saturday is a working day in India": true,
+   "festival order seen last year is not unusual": true,
+   "receivable days compared with last year": true,
+   "tax carries the profile's name": true,
+   "cash figures labelled incl. GST": true
+  }
+ }
+}

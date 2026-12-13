@@ -9,8 +9,11 @@ import pandas as pd
 
 from ..classification import (FINANCING, INVESTING, NON_FLOW, OPENING, OPERATING_CASH_CLASSES, OPERATING_REVENUE,
                               OPEX, OTHER_INCOME)
-from ..utils import fmt_money, fmt_months, from_json_number, fmt_pct, md_table, month_label, r2, safe_div
+from ..utils import first_upper, fmt_money, fmt_months, from_json_number, fmt_pct, md_table, month_label, r2, safe_div
 from .base import Agent, Check, PipelineContext
+
+
+LIMIT_WARNING = 0.85        # share of the overdraft used that counts as close to the limit
 
 
 class CashFlowAnalystAgent(Agent):
@@ -38,8 +41,11 @@ class CashFlowAnalystAgent(Agent):
         # gross burn = cash spent per month. Including view: all operating spend + investing outflows (capex,
         # deposits paid). Excluding view: recurring operating spend only (no investing, no one-off items).
         inv_out = -monthly((flows["flow"] == INVESTING) & (flows["amount"] < 0))
-        op_out = -monthly(flows["flow"] == OPEX) + inv_out
         op_out_recurring = -monthly((flows["flow"] == OPEX) & ~one_off)
+        one_off_out = -monthly((flows["flow"] == OPEX) & one_off & (flows["amount"] < 0))
+        op_out = op_out_recurring + one_off_out + inv_out
+        receipts = monthly(flows["flow"] == OPERATING_REVENUE)
+        other_in = monthly((flows["amount"] > 0) & ~flows["flow"].isin([OPERATING_REVENUE, OPEX]))
         # core operating result: operating revenue - operating expenses, without one-off items. Other income
         # (interest, refunds, write-backs) is not operating, so it is left out of this view.
         operating_core = monthly(flows["flow"].isin([OPERATING_REVENUE, OPEX]) & ~one_off)
@@ -47,30 +53,50 @@ class CashFlowAnalystAgent(Agent):
         opening, basis = self._opening_cash(ctx, float(net.sum()))
         closing = opening + net.cumsum()
         current_cash = float(closing.iloc[-1])
+        # a sanctioned overdraft lets the balance go down to -credit_limit: that is the floor, not zero
+        floor = -float(cfg.credit_limit or 0.0)
+        available = current_cash - floor
+        daily = opening + flows.groupby("date")["amount"].sum().sort_index().cumsum()
+        low = float(daily.min()) if len(daily) else current_cash
+        funding = {"credit_limit": r2(-floor), "floor": r2(floor), "available_funds": r2(available),
+                   "lowest_balance": r2(low), "lowest_balance_date": str(daily.idxmin().date()) if len(daily) else None,
+                   "lowest_headroom": r2(low - floor),
+                   "days_overdrawn_share": r2(float((daily.resample("D").last().ffill() < 0).mean()), 4) if len(daily) else 0.0,
+                   "peak_utilisation": r2(safe_div(max(-low, 0.0), -floor), 4) if floor else None,
+                   "current_utilisation": r2(safe_div(max(-current_cash, 0.0), -floor), 4) if floor else None}
         last_period = months[-1]
 
-        # -- burn and runway, twice (full months only, last 3):
-        #    including: every non-financing cash flow (operating incl. one-offs + investing)
-        #    excluding: core operating result only (no investing, no one-off items, no other income)
+        # -- burn and runway (full months only, last 3). Every view starts from the same inflow, operating revenue,
+        #    and each adds outflows to the one before, so a wider view can never show less burn:
+        #    excluding: recurring operating costs; including: + one-off costs and investing payments;
+        #    after financing: + loan repayments, interest and owner drawings.
+        #    Other income, refunds of investments and new funding are listed separately, never netted.
         window = full[-3:] if len(full) else months[-3:]
 
         def burn_view(gross: pd.Series, free: pd.Series, label: str, basis_text: str) -> dict[str, Any]:
             g = float(gross.reindex(window).mean())
             avg_free = float(free.reindex(window).mean())
             nb = max(0.0, -avg_free)
-            rw = (current_cash / nb if current_cash > 0 else 0.0) if nb > 0 else math.inf
+            rw = (available / nb if available > 0 else 0.0) if nb > 0 else math.inf
             zm = (str(last_period + math.ceil(rw)) if math.isfinite(rw) and rw > 0
                   else (str(last_period) if rw == 0 else None))
             return {"label": label, "basis": basis_text, "gross_burn": r2(g), "avg_free_cash_flow": r2(avg_free),
                     "net_burn": r2(nb), "runway_months": r2(rw) if math.isfinite(rw) else math.inf,
                     "cash_zero_month": zm, "status": "cash-generative" if nb == 0 else "burning"}
 
-        burn_incl = burn_view(op_out, operating + investing, "including investing and one-off items",
-                              "-(operating + investing cash flow)")
-        burn_excl = burn_view(op_out_recurring, operating_core,
+        burn_incl = burn_view(op_out, receipts - op_out, "including investing and one-off items",
+                              "operating payments + one-off costs + investing payments - operating revenue")
+        burn_excl = burn_view(op_out_recurring, receipts - op_out_recurring,
                               "excluding investing and one-off items",
-                              "-(operating revenue - operating expenses), one-off items, other income and "
-                              "investing left out")
+                              "recurring operating payments - operating revenue")
+        views = {"including_investing_and_one_offs": burn_incl, "excluding_investing_and_one_offs": burn_excl}
+        # money that also leaves for loans and the owners, when it does in the window
+        fin_out = -monthly((flows["flow"] == FINANCING) & (flows["amount"] < 0))
+        if float(fin_out.reindex(window).sum()) > 0:
+            paid = flows[(flows["flow"] == FINANCING) & (flows["amount"] < 0) & flows["month"].isin(window)]
+            names = (-paid.groupby("category")["amount"].sum()).sort_values(ascending=False).index
+            views["after_financing"] = burn_view(op_out + fin_out, receipts - op_out - fin_out, "after financing payments ("
+                                                 + ", ".join(map(str, names)) + ")", "all payments - operating revenue")
         gross_burn, net_burn = burn_incl["gross_burn"], burn_incl["net_burn"]
         runway = from_json_number(burn_incl["runway_months"])
         zero_month = burn_incl["cash_zero_month"]
@@ -81,8 +107,8 @@ class CashFlowAnalystAgent(Agent):
         projection = []
         for h in range(1, cfg.forecast_horizon + 1):
             projection.append({"month": str(last_period + h), "projected_cash": r2(current_cash - net_burn * h)})
-        below_buffer = next((p["month"] for p in projection if p["projected_cash"] < buffer), None)
-        below_zero = next((p["month"] for p in projection if p["projected_cash"] < 0), None)
+        below_buffer = next((p["month"] for p in projection if p["projected_cash"] - floor < buffer), None)
+        below_zero = next((p["month"] for p in projection if p["projected_cash"] < floor), None)
 
         table = []
         for m in months:
@@ -96,10 +122,21 @@ class CashFlowAnalystAgent(Agent):
         revenue_total = ctx.results["financial_summary"]["totals"]["cash"]["revenue"]   # cash flow is cash basis
 
         shortages = []
-        if current_cash < 0:
+        if floor:
+            peak, now = funding["peak_utilisation"], funding["current_utilisation"]
+            if peak >= LIMIT_WARNING or now > 0:
+                shortages.append({
+                    "severity": "critical" if available < 0 or peak > 1 else "high" if peak >= LIMIT_WARNING else "medium",
+                    "issue": "Overdraft exceeded" if peak > 1 else
+                             "Overdraft close to its limit" if peak >= LIMIT_WARNING else "Overdraft in use",
+                    "detail": f"{fmt_money(max(-current_cash, 0), ctx.sym)} of the {fmt_money(-floor, ctx.sym)} overdraft "
+                              f"is in use ({fmt_pct(now, 0)}), leaving {fmt_money(available, ctx.sym)}. At the lowest "
+                              f"point, {funding['lowest_balance_date']}, {fmt_pct(peak, 0)} was used and only "
+                              f"{fmt_money(low - floor, ctx.sym)} was left."})
+        elif current_cash < 0:
             shortages.append({"severity": "critical", "issue": "Cash balance is negative",
                               "detail": f"Current cash is {fmt_money(current_cash, ctx.sym)}."})
-        if hist_negative:
+        if hist_negative and not floor:
             shortages.append({"severity": "high", "issue": "Cash went negative in the past",
                               "detail": "Closing cash below zero in: " + ", ".join(month_label(m) for m in hist_negative)})
         if below_zero:
@@ -112,9 +149,9 @@ class CashFlowAnalystAgent(Agent):
                               "detail": f"Buffer = {cfg.cash_buffer_months:g} months of gross burn = "
                                         f"{fmt_money(buffer, ctx.sym)}; projected to be breached around "
                                         f"{month_label(below_buffer)}."})
-        if current_cash >= 0 and current_cash < buffer:
+        if 0 <= available < buffer:
             shortages.append({"severity": "high", "issue": "Cash already below the safety buffer",
-                              "detail": f"{fmt_money(current_cash, ctx.sym)} vs buffer {fmt_money(buffer, ctx.sym)}."})
+                              "detail": f"{fmt_money(available, ctx.sym)}{' of unused overdraft' if floor else ''} vs buffer {fmt_money(buffer, ctx.sym)}."})
         vol = self._volatility(operating.reindex(full), -monthly(flows["flow"] == OPEX), full, cfg)
         cv = vol["cv"]
         if vol["volatile"] and len(full) >= 4:
@@ -125,7 +162,7 @@ class CashFlowAnalystAgent(Agent):
         statement = self._statement(flows)
         data = {
             "opening_cash": r2(opening), "opening_cash_basis": basis,
-            "current_cash": r2(current_cash), "as_of_month": str(last_period),
+            "current_cash": r2(current_cash), "as_of_month": str(last_period), "funding": funding,
             "totals": {"inflows": r2(float(inflows.sum())), "outflows": r2(float(outflows.sum())),
                        "operating_cf": r2(float(operating.sum())), "investing_cf": r2(float(investing.sum())),
                        "financing_cf": r2(float(financing.sum())), "net_cash_flow": r2(float(net.sum()))},
@@ -139,8 +176,8 @@ class CashFlowAnalystAgent(Agent):
                      "cash_zero_month": zero_month,
                      "cash_buffer_target": r2(buffer),
                      "status": "cash-generative" if net_burn == 0 else "burning",
-                     "views": {"including_investing_and_one_offs": burn_incl,
-                               "excluding_investing_and_one_offs": burn_excl},
+                     "views": views,
+                     "other_inflows_avg_not_counted": r2(float(other_in.reindex(window).mean())),
                      "one_off_items_in_window": r2(float(-flows[one_off & flows["month"].isin(window)]
                                                          ["amount"].sum())),
                      "core_operating_result_avg": r2(float(operating_core.reindex(window).mean())),
@@ -159,6 +196,12 @@ class CashFlowAnalystAgent(Agent):
             "shortage_flags": shortages,
         }
         return data
+
+    @staticmethod
+    def by_width(views: dict) -> list[dict]:
+        """Burn views from the narrowest to the widest."""
+        return [views[k] for k in ("excluding_investing_and_one_offs", "including_investing_and_one_offs",
+                                   "after_financing") if k in views]
 
     @staticmethod
     def _statement(flows: pd.DataFrame) -> dict[str, Any]:
@@ -203,7 +246,7 @@ class CashFlowAnalystAgent(Agent):
         return 0.0, "ASSUMED 0 - no balance information supplied"
 
     @staticmethod
-    def _render_statement(st: dict, t: dict, s: str) -> list[str]:
+    def _render_statement(st: dict, t: dict, s: str, tax: str = "") -> list[str]:
         rows = []
         for key, title in (("operating", "Operating activities"), ("investing", "Investing activities"),
                            ("financing", "Financing activities")):
@@ -212,8 +255,8 @@ class CashFlowAnalystAgent(Agent):
             rows += [(f"  {ln['line']}", fmt_money(ln["amount"], s)) for ln in sec["lines"]] or [("  (none)", "")]
             rows.append((f"**Net cash from {title.lower()}**", f"**{fmt_money(sec['net'], s)}**"))
         rows.append(("**Net change in cash**", f"**{fmt_money(t['net_cash_flow'], s)}**"))
-        return [md_table(["Line", "Amount"], rows), "",
-                f"Operating: receipts from customers {fmt_money(st['operating']['receipts_from_customers'], s)}, "
+        return [md_table(["Line", f"Amount{tax}"], rows), "",
+                f"Operating{tax}: receipts from customers {fmt_money(st['operating']['receipts_from_customers'], s)}, "
                 f"other income {fmt_money(st['operating']['other_income'], s)}, operating payments "
                 f"{fmt_money(st['operating']['operating_payments'], s)}. Total inflows {fmt_money(t['inflows'], s)}, "
                 f"outflows {fmt_money(-t['outflows'], s)}.", ""]
@@ -245,6 +288,15 @@ class CashFlowAnalystAgent(Agent):
                                f"deviation, so the coefficient of variation is not used. Standard deviation = "
                                f"{fmt_pct(share)} of average monthly operating expenses (volatile above "
                                f"{fmt_pct(limit, 0)})."}
+
+    @staticmethod
+    def _views_consistent(views: dict) -> tuple[bool, str]:
+        order = [views[k] for k in ("excluding_investing_and_one_offs", "including_investing_and_one_offs",
+                                    "after_financing") if k in views]
+        ok = all(b["gross_burn"] >= a["gross_burn"] - 0.01 and b["net_burn"] >= a["net_burn"] - 0.01
+                 and from_json_number(b["runway_months"]) <= from_json_number(a["runway_months"]) + 0.01
+                 for a, b in zip(order, order[1:]))
+        return ok, "net burn " + " <= ".join(str(v["net_burn"]) for v in order)
 
     def verify(self, d: dict, ctx: PipelineContext) -> list[Check]:
         t = d["totals"]
@@ -286,6 +338,8 @@ class CashFlowAnalystAgent(Agent):
                             or d["burn"]["views"]["excluding_investing_and_one_offs"]["net_burn"] > 0,
                             f"core operating result {core}/month; burn excl. one-offs "
                             f"{d['burn']['views']['excluding_investing_and_one_offs']['net_burn']}/month"),
+            self.check_true("burn never falls, and runway never rises, when a view includes more outflows",
+                            *self._views_consistent(d["burn"]["views"])),
             self.check_true("burn figures are non-negative",
                             all(v["gross_burn"] >= 0 and v["net_burn"] >= 0 for v in d["burn"]["views"].values()),
                             "; ".join(f"{k}: gross {v['gross_burn']}, net {v['net_burn']}"
@@ -299,23 +353,34 @@ class CashFlowAnalystAgent(Agent):
         L = [f"# Cash Flow Analysis - {ctx.config.company_name}", "",
              f"*Agent 2: {self.name} | Cash position as of end of {month_label(d['as_of_month'])} | "
              "All figures computed in Python.*", "",
+             *([f"*Amounts are what moved through the bank, including {ctx.tax_name}"
+                + ("; profit in the financial summary excludes it" if "excl" in ctx.rep else "") + ".*", ""] if ctx.incl else []),
              "## Cash position", "",
              md_table(["Metric", "Value", "How it is calculated"], [
                  ("Opening cash", fmt_money(d["opening_cash"], s), d["opening_cash_basis"]),
                  ("Current cash balance", fmt_money(d["current_cash"], s), "Opening cash + all net cash flows"),
+                 *([("Overdraft limit", fmt_money(d["funding"]["credit_limit"], s), "company_profile.json"),
+                    ("Available funds", fmt_money(d["funding"]["available_funds"], s), "Cash balance + overdraft limit"),
+                    ("Lowest balance in the period", fmt_money(d["funding"]["lowest_balance"], s),
+                     f"End of day, {d['funding']['lowest_balance_date']}; "
+                     f"{fmt_pct(d['funding']['peak_utilisation'], 0)} of the overdraft used"),
+                    ("Days overdrawn", fmt_pct(d["funding"]["days_overdrawn_share"], 0), "Share of days below zero")]
+                   if d["funding"]["credit_limit"] else []),
                  ("Safety buffer target", fmt_money(b["cash_buffer_target"], s),
                   f"{ctx.config.cash_buffer_months:g} months x gross burn (including investing and one-off items)"),
              ], "lrl"), "",
              "## Burn rate and runway", "",
              f"Average of the last 3 full months ({', '.join(month_label(x) for x in b['window_months'])}). "
              f"One-off items in this window: {fmt_money(b['one_off_items_in_window'], s)}.", "",
-             md_table(["View", "Gross burn / month", "Net burn / month", "Runway", "Cash-zero month", "Net burn ="],
-                      [(v["label"].capitalize(), fmt_money(v["gross_burn"], s), fmt_money(v["net_burn"], s),
+             md_table(["View", f"Gross burn / month{ctx.incl}", f"Net burn / month{ctx.incl}", "Runway", "Cash-zero month", "Net burn ="],
+                      [(first_upper(v["label"]), fmt_money(v["gross_burn"], s), fmt_money(v["net_burn"], s),
                         fmt_months(v["runway_months"]),
                         month_label(v["cash_zero_month"]) if v["cash_zero_month"] else "n/a", v["basis"])
-                       for v in b["views"].values()], "lrrrll"), "",
+                       for v in self.by_width(b["views"])], "lrrrll"), "",
+             f"Not counted in any view: {fmt_money(b['other_inflows_avg_not_counted'], s)} a month of other income, "
+             "investment refunds and new funding.", "",
              "## Cash flow statement (whole period)", "",
-             *self._render_statement(d["cash_flow_statement"], t, s),
+             *self._render_statement(d["cash_flow_statement"], t, s, ctx.incl),
              f"- Operating cash-flow margin: **{fmt_pct(m['operating_cf_margin'])}** (operating cash flow / revenue).",
              f"- Months with negative operating cash flow: **{m['negative_operating_months']} of {m['full_months']}** "
              "full months.",
@@ -324,7 +389,7 @@ class CashFlowAnalystAgent(Agent):
              f"- Best month: {month_label(m['best_month']['month'])} ({fmt_money(m['best_month']['net'], s)}); "
              f"worst month: {month_label(m['worst_month']['month'])} ({fmt_money(m['worst_month']['net'], s)}).",
              "", "## Monthly cash flow", "",
-             md_table(["Month", "Inflows", "Outflows", "Operating CF", "Investing CF", "Financing CF", "Net",
+             md_table(["Month", f"Inflows{ctx.incl}", f"Outflows{ctx.incl}", "Operating CF", "Investing CF", "Financing CF", "Net",
                        "Closing cash"],
                       [(month_label(r["month"]) + (" (partial)" if r["partial"] else ""), fmt_money(r["inflows"], s),
                         fmt_money(-r["outflows"], s), fmt_money(r["operating_cf"], s), fmt_money(r["investing_cf"], s),
@@ -349,8 +414,8 @@ class CashFlowAnalystAgent(Agent):
               "- One-off items: operating expense / other income whose category and sub-category occur in at "
               f"most {ctx.config.one_off_max_months} month(s) of the period, plus any listed in one_off_categories "
               "(company_profile.json). Costs that recur, even yearly (bonus, audit, insurance), stay in the run-rate.",
-              "- Burn excluding investing and one-off items is the core operating burn: operating revenue minus "
-              "operating expenses; other income (interest, refunds) is not counted.",
+              "- All burn views start from operating revenue and only add outflows, so a wider view never shows less "
+              "burn. Other income, investment refunds and new funding are never netted into burn.",
               "- Gross burn including investing and one-off items = all operating payments + investing payments "
               "(capex, deposits paid). Gross burn excluding them = recurring operating payments only.",
               "- Burn rates use the last 3 *full* months so a partial month cannot understate spend.", ""]

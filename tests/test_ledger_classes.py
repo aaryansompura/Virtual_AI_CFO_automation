@@ -135,8 +135,8 @@ class OperatingProfitPipelineTest(unittest.TestCase):
         views = self.cf["burn"]["views"]
         incl, excl = views["including_investing_and_one_offs"], views["excluding_investing_and_one_offs"]
         self.assertEqual(self.cf["burn"]["window_months"], ["2025-04", "2025-05", "2025-06"])
-        # Apr -13,000 op - 90,000 fit-out; May -20,000 op + 100,000 deposit back; Jun -67,000 op
-        self.assertAlmostEqual(incl["net_burn"], 30000, places=2)
+        # gross incl. below minus 380,000 of revenue; the May deposit refund and other income are not netted
+        self.assertAlmostEqual(incl["net_burn"], (490000 + 400000 + 450000) / 3 - 380000, places=2)
         # gross incl.: operating spend + investing outflows (Apr fit-out 90,000; Jun events 50,000)
         self.assertAlmostEqual(incl["gross_burn"], (490000 + 400000 + 450000) / 3, places=2)
         # core operating only: Apr / May / Jun each 380,000 - 400,000 = -20,000 (the June events happened
@@ -145,7 +145,7 @@ class OperatingProfitPipelineTest(unittest.TestCase):
         self.assertAlmostEqual(excl["gross_burn"], 400000, places=2)
         self.assertAlmostEqual(self.cf["burn"]["core_operating_result_avg"], -20000, places=2)
         cash = self.cf["current_cash"]
-        self.assertAlmostEqual(incl["runway_months"], round(cash / 30000, 2), places=2)
+        self.assertAlmostEqual(incl["runway_months"], round(cash / (200000 / 3), 2), places=2)
         self.assertAlmostEqual(excl["runway_months"], round(cash / 20000, 2), places=2)
         report = (self.out / "reports" / "cfo_report.md").read_text(encoding="utf-8")
         self.assertIn("Including investing and one-off items", report)

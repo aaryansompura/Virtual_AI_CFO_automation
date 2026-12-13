@@ -290,7 +290,7 @@ class AnomalyJudgementTest(unittest.TestCase):
         self.assertIn("Revenue drops by stream", report)
         self.assertIn("## Revenue lost from customers", summary)
         self.assertIn("Revenue lost from customers", report)
-        self.assertIn("Not flagged - the same month last year fell too", summary)
+        self.assertIn("Not flagged: Self-serve Sales", summary)
 
 
 class SignalHelpersTest(unittest.TestCase):

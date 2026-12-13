@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from .accrual import build_pnl, sales_tax_labels
+from .cash_commitments import build_cash_plan
 from .agents.base import Check, HandoffValidationError, PipelineContext
 from .agents.cash_flow import CashFlowAnalystAgent
 from .agents.cfo_report import CFOReportingAgent
@@ -17,11 +19,15 @@ from .agents.data_analyst import FinancialDataAnalystAgent
 from .agents.forecasting import FinancialForecastingAgent
 from .agents.strategy import FinancialStrategyAgent
 from .config import Config
+from .crosscheck import findings, loan_position
 from .data_roles import assign_roles, select_money_sources
-from .documents import analyse_all, load_documents
+from .documents import analyse_all, load_documents, read_documents
 from .loader import LoaderError, LoadIssue, load_input
+from .payment_checks import late_statutory, pair_bounced
 from .reconciliation import load_profiles, quality_score, reconcile
+from .subledgers import USED_FOR, link_ledger, load_subledgers
 from .utils import fmt_money, fmt_number, set_number_format, write_json, write_text
+from .working_capital import measure
 from .validation import DataValidationError, preprocess, render_validation_report
 
 AGENT_CLASSES = [FinancialDataAnalystAgent, CashFlowAnalystAgent, FinancialForecastingAgent,
@@ -44,6 +50,22 @@ def setup_logging(output_dir: Path, verbose: bool = False) -> logging.Logger:
     fh.setFormatter(fmt)
     log.addHandler(fh)
     return log
+
+
+def _files_used(load, docs: list[dict], subs: dict, rec: dict, config: Config) -> dict[str, str]:
+    """What each input file was used for."""
+    used = {name: "the cash ledger (every cash figure)" for name in load.layouts}
+    for d in docs:
+        used[d["file"]] = ("accrual revenue and receivables" if d["kind"] == "receivable"
+                           else "purchases, payables and overpayment checks")
+    for kind, x in subs.items():
+        for name in x["file"].split(", "):
+            used[name] = USED_FOR[kind]
+    for f in rec["files"]:
+        if f.get("status") == "checked" and f["file"] not in used:
+            used[f["file"]] = "a cross-check: each figure is compared with the same figure rebuilt from the other files"
+    used[Path(config.profile_source or "company_profile.json").name] = "settings"
+    return used
 
 
 def run_pipeline(config: Config, stage: str = "all", log: logging.Logger | None = None) -> PipelineContext:
@@ -82,12 +104,23 @@ def run_pipeline(config: Config, stage: str = "all", log: logging.Logger | None 
                 "warning", op["file"],
                 f"{op['column']} for {op['period']} is {fmt_number(op['value'], 2)} but company_profile.json gives opening "
                 f"cash {fmt_number(config.opening_cash, 2)}; the settings file is used. Check which is right."))
+    # ---- link ledger rows to the documents they settle (invoices, bills, settlements, employees)
+    subs = load_subledgers(Path(config.input_dir), set(load.layouts), config.date_format)
+    doc_files = [d for d in read_documents(Path(config.input_dir), roles, config.date_format)
+                 if d["file"] not in load.layouts]
+    load.frames = [link_ledger(fr, doc_files, subs, config.date_format, config.reversal_window_days) for fr in load.frames]
+    for kind, x in subs.items():
+        log.info("supporting file: %s read as %s (%d rows)", x["file"], kind, len(x["frame"]))
     tx, report = preprocess(load, date_format=config.date_format, period=(config.period_start, config.period_end),
                             rules=config.build_rules(),
                             one_off={"max_months": config.one_off_max_months,
                                      "one_off_categories": config.one_off_categories,
-                                     "recurring_categories": config.recurring_categories})
+                                     "recurring_categories": config.recurring_categories},
+                            label_pattern=(config.label_pattern_min_share, config.label_pattern_min_count))
     report.settings = config.settings_summary()
+    bounced = pair_bounced(tx, config.reversal_window_days)
+    if bounced:                                # an unlabelled reversal took the class of the receipt it cancels
+        report.classification_methods = {str(k): int(v) for k, v in tx["classified_by"].value_counts().items()}
     log.info("Validated %d of %d rows from %d file(s); %d months (%s to %s)",
              report.rows_valid, report.rows_loaded, len(report.files_read), len(report.months),
              report.date_start, report.date_end)
@@ -105,12 +138,24 @@ def run_pipeline(config: Config, stage: str = "all", log: logging.Logger | None 
     documents["reporting_basis_requested"] = config.reporting_basis or "auto"
     documents["reporting_basis"] = ("accrual" if has_docs else "cash") if config.reporting_basis in (None, "accrual") \
         else "cash"
+    has_links = tx["linked_file"] != ""
+    documents["links"] = {"rows": int(has_links.sum()),
+                          "by_file": {str(k): {str(m): int(n) for m, n in g["link_method"].value_counts().items()}
+                                      for k, g in tx[has_links].groupby("linked_file")}}
+    documents["pnl"] = (build_pnl(docs, subs, tx, (config.period_start, config.period_end), config)
+                        if documents["reporting_basis"] == "accrual" else None)
+    documents["sales_tax"] = sales_tax_labels(tx, documents["pnl"], config)
+    documents["working_capital"] = measure(documents, config.working_capital_tolerance)
+    documents["pattern_labels"] = report.pattern_labels
+    documents["cash_plan"] = build_cash_plan(docs, subs, tx, report.document_payments, documents["pnl"], config,
+                                             report.months)
+    documents["bounced"] = bounced
+    documents["late_statutory"] = late_statutory(tx, config, (config.period_start, config.period_end))
+    documents["loan"] = loan_position(subs, pd.Timestamp(config.period_end))
     for f in documents["files"]:
         log.info("documents: %s holds %d %s document(s) (%s)", f["file"], f["documents"], f["kind"], f["basis"])
     log.info("Reporting basis for profit, margin and growth: %s (requested: %s)", documents["reporting_basis"],
              documents["reporting_basis_requested"])
-    data_dir.mkdir(parents=True, exist_ok=True)
-    write_json(data_dir / "documents.json", documents)
 
     # ---- data quality from evidence: summary figures reproduced, unclassified money, component differences
     frames = {}
@@ -118,12 +163,21 @@ def run_pipeline(config: Config, stage: str = "all", log: logging.Logger | None 
         frames[d["kind"]] = d["frame"]
     rec = reconcile(Path(config.input_dir), roles, load_profiles(data_dir), tx,
                     pd.PeriodIndex(report.months, freq="M"), config.opening_cash, documents, frames)
+    documents["findings"] = findings(documents, subs, tx, (config.period_start, config.period_end), config, rec)
+    log.info("Cross-file checks: %d finding(s), %d ledger row(s) linked to documents", len(documents["findings"]),
+             documents["links"]["rows"])
+    documents["files_used"] = _files_used(load, docs, subs, rec, config)
+    for name, use in documents["files_used"].items():
+        if name in report.files_excluded:
+            report.files_excluded[name] = (f"USED for {use}. Not added to the money table, so its money is counted "
+                                           "once")
+    write_json(data_dir / "documents.json", documents)
     dq = quality_score(rec, tx, report.rows_loaded, report.rows_valid)
     report.data_quality_score, report.data_quality = dq["score"], dq
     # the role stage only samples a summary file's columns; state the cell-by-cell reconciliation result instead
     checked = {f["file"]: f for f in rec["files"] if f.get("status") == "checked"}
     for name, reason in list(report.files_excluded.items()):
-        if name in checked:
+        if name in checked and not reason.startswith("USED for"):
             f = checked[name]
             report.files_excluded[name] = re.sub(r"\(\d+% of its figures reproduced\)",
                                                  f"({f['reproduced']} of {f['cells']} figures reproduced cell by cell)",

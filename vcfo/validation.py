@@ -10,11 +10,13 @@ import pandas as pd
 
 from .classification import NON_FLOW, OPENING, OPERATING_REVENUE, Rules, classify, flag_one_offs
 from .loader import LoadResult, parse_dates
+from .subledgers import apply_pattern_labels, label_linked
 from .utils import fmt_money, md_table, month_label
 
 CLEAN_COLUMNS = ["date", "month", "description", "counterparty", "reference_id", "payment_method", "category",
                  "sub_category", "std_category",
-                 "flow", "amount", "balance", "source", "source_row", "granularity", "classified_by", "one_off"]
+                 "flow", "amount", "balance", "source", "source_row", "granularity", "classified_by", "one_off",
+                 "linked_file", "link_method"]
 
 
 class DataValidationError(Exception):
@@ -50,6 +52,7 @@ class ValidationReport:
     data_quality_score: int = 0
     data_quality: dict = field(default_factory=dict)     # evidence behind the score (see vcfo/reconciliation.py)
     issues: list[Issue] = field(default_factory=list)
+    pattern_labels: list[dict] = field(default_factory=list)   # rows labelled from their narration pattern
     document_payments: Any = None                        # ledger rows with a document reference (not serialised)
 
     def add(self, level: str, code: str, message: str, count: int = 0, examples: list[str] | None = None):
@@ -78,7 +81,8 @@ def _examples(df: pd.DataFrame, n: int = 5) -> list[str]:
 def preprocess(load: LoadResult, today: _dt.date | None = None, date_format: str = "auto",
                period: tuple[str, str] | None = None,
                rules: Rules | None = None,
-               one_off: dict | None = None) -> tuple[pd.DataFrame, ValidationReport]:
+               one_off: dict | None = None,
+               label_pattern: tuple[float, int] | None = None) -> tuple[pd.DataFrame, ValidationReport]:
     """Clean and classify the loaded rows. period: (start, end) ISO dates from the settings file; rows
     outside it are removed and every month of it is reported, including months with no data."""
     rep = ValidationReport(files_read=list(load.files_read), layouts=dict(load.layouts),
@@ -160,7 +164,7 @@ def preprocess(load: LoadResult, today: _dt.date | None = None, date_format: str
     # ---- direction and classification
     # Direction (money in / out) is the amount's sign, which the loader set from the type or debit/credit
     # columns, or the signed amount itself. Nothing below changes it, and descriptions are never read.
-    for col in ("account_code", "sub_category", "reference_id", "payment_method"):
+    for col in ("account_code", "sub_category", "reference_id", "payment_method", "linked_file", "link_method"):
         if col not in df.columns:
             df[col] = ""
         df[col] = df[col].fillna("")
@@ -169,6 +173,19 @@ def preprocess(load: LoadResult, today: _dt.date | None = None, date_format: str
            zip(df["category_raw"], df["direction"], df["account_code"], df["sub_category"], df["date"])]
     df = df.assign(category=[c[0] for c in cls], std_category=[c[1] for c in cls],
                    flow=[c[2] for c in cls], classified_by=[c[3] for c in cls])
+
+    # an unlabelled row that settles a known document takes the label of the other rows linked to that file
+    labelled = label_linked(df)
+    if labelled:
+        rep.add("info", "labelled_by_link", f"{labelled} row(s) had no category but are linked to an invoice, bill, "
+                "settlement or employee; they take the category of the other rows linked to the same file.", labelled)
+
+    # then: a row with no label takes the one its narration pattern consistently carries in the company's own rows
+    if label_pattern and label_pattern[1]:
+        rep.pattern_labels = apply_pattern_labels(df, *label_pattern)
+        if rep.pattern_labels:
+            rep.add("info", "labelled_by_pattern", f"{len(rep.pattern_labels)} row(s) had no category; each took the label "
+                    "that other rows with the same narration carry (listed under Classification).", len(rep.pattern_labels))
 
     # ---- a signed-amount file with no negatives and no type column: report it, do not guess
     for src, g in df.groupby("source"):
@@ -305,12 +322,15 @@ def render_validation_report(rep: ValidationReport, tx: pd.DataFrame, sym: str) 
              "then the category label (configured classification_rules first, then the built-in generic rules; "
              "only a class that agrees with the entry's direction), the chart_of_accounts mapping (account code, "
              "sub-category, category), and finally the direction alone (money out = operating_expense, money in = "
-             "other_income). Descriptions and vendor names are never used. The direction comes from the type or "
+             "other_income). Vendor names and keywords in descriptions are never used; a row with no category takes a "
+             "label only through a document it settles, or from the label its narration pattern consistently carries in "
+             "this company's own rows (thresholds in company_profile.json). The direction comes from the type or "
              "debit/credit column, or the amount's sign, and is never changed.", "",
              md_table(["Method", "Rows"], rep.classification_methods.items()), "",
              md_table(["Flow class", "Rows", "Net amount"],
                       [(f, int(len(g)), fmt_money(g["amount"].sum(), sym, 2))
                        for f, g in tx.groupby("flow")]), "",
+             *render_pattern_labels(rep.pattern_labels, rep.settings, sym),
              "## Issues", ""]
     if not rep.issues:
         lines.append("No issues found.")
@@ -322,6 +342,18 @@ def render_validation_report(rep: ValidationReport, tx: pd.DataFrame, sym: str) 
             lines.append(f"  - Examples: {'; '.join(i.examples)}")
     lines += ["", *render_data_quality(rep.data_quality, sym)]
     return "\n".join(lines)
+
+
+def render_pattern_labels(rows: list[dict], settings: dict, sym: str,
+                          heading: str = "### Labels applied from matching narrations") -> list[str]:
+    if not rows:
+        return []
+    rule = (f"at least {settings['label_pattern_min_count']} rows and {settings['label_pattern_min_share']:.0%} of those "
+            "with the same narration and direction agree") if settings.get("label_pattern_min_count") else "see settings"
+    return [heading, "", f"{len(rows)} rows had no category. Rule: {rule}.", "",
+            md_table(["Date", "Narration", "Amount", "Was", "Label applied", "Class", "Evidence"],
+                     [(r["date"], r["description"][:44], fmt_money(r["amount"], sym), r["current_class"],
+                       r["suggested_category"], r["suggested_class"], r["evidence"]) for r in rows], "llrllll"), ""]
 
 
 def render_data_quality(dq: dict, sym: str, heading: str = "## Data quality score", max_rows: int = 40) -> list[str]:

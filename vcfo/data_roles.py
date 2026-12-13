@@ -875,6 +875,9 @@ def _score(p: dict[str, Any], grain: str | None, derived_cover: float, any_deriv
         b += 0.15 if n_bal == n_money else 0.0
         b += 0.35 if rb else 0.0
         b += 0.10 if has_time else 0.0
+        # dated events whose own flows move the balance: a bank statement (used as a ledger by
+        # select_money_sources), also when it carries a cheque / reference number
+        b += 0.40 if rb and grain == "event" and flows else 0.0
 
     scores = {TRANSACTIONAL: t, AGGREGATE: a, MASTER: m, BALANCE: b}
     return {k: round(min(v, 1.0), 4) for k, v in scores.items()}, ev
@@ -1019,6 +1022,7 @@ def assign_roles(input_dir: Path, output_dir: Path | None = None) -> dict[str, A
             "id_column": sem.get("id_column"),
             "amount_columns": sem.get("amount_columns", []),
             "balance_columns": sem.get("balance_columns", []),
+            "running_balance": p.get("running_balance"),
             "direction_column": sem.get("direction_column"),
             "role_scores": scores,
             "evidence": evidence,
@@ -1055,6 +1059,9 @@ def select_money_sources(doc: dict[str, Any]) -> dict[str, Any]:
                                    files (it is a summary of money already counted); otherwise used, since
                                    it is the only record of that money
       NEEDS_REVIEW                 excluded (no guessing), unless no other file is usable
+      Bank statement present       an event ledger whose running balance follows its own flows holds every cash
+                                   movement of the account, so files without one (order lists, invoices, MIS
+                                   summaries) describe money already in it or not yet paid: excluded
 
     Also reports opening_cash: the opening balance of a period summary whose first period is the
     period the used ledgers start in (with its last closing balance as a cross-check), or None.
@@ -1085,6 +1092,9 @@ def select_money_sources(doc: dict[str, Any]) -> dict[str, Any]:
             dropped_events[drop] = (f"describes the same money as {keep} ({o.get('link', 'matching amounts')}); "
                                     f"{keep} is kept as the cash ledger so the money is counted once")
 
+    statements = [n for n in events if n not in dropped_events and entries[n].get("grain") == "event"
+                  and (entries[n].get("running_balance") or {}).get("match_ratio", 0.0) >= 0.95]
+
     for name, e in entries.items():
         role = e["role"]
         if role == MASTER:
@@ -1095,6 +1105,10 @@ def select_money_sources(doc: dict[str, Any]) -> dict[str, Any]:
             excluded[name] = "point-in-time balances (BALANCE), not money flows"
         elif name in dropped_events:
             excluded[name] = dropped_events[name]
+        elif statements and name not in statements and not (
+                role == AGGREGATE and (e.get("derivation_summary") or {}).get("combined_coverage", 0.0) >= 0.5):
+            excluded[name] = (f"not a cash ledger; {', '.join(statements)} is a bank statement with a running "
+                              "balance and already holds every cash movement")
         elif role == AGGREGATE:
             cover = (e.get("derivation_summary") or {}).get("combined_coverage", 0.0)
             sources = [d["source"] for d in e.get("derived_from", [])]

@@ -48,6 +48,21 @@ class PipelineContext:
         return pd.PeriodIndex(self.validation.full_months, freq="M")
 
     @property
+    def tax_name(self) -> str:
+        return (self.documents.get("sales_tax") or {}).get("name", "sales tax")
+
+    @property
+    def incl(self) -> str:
+        """' incl. GST' when ledger, invoice and bill amounts include the sales tax, else ''."""
+        return (self.documents.get("sales_tax") or {}).get("cash", "")
+
+    @property
+    def rep(self) -> str:
+        """The same label for figures on the reporting basis: ' excl. GST', ' incl. GST' or ''."""
+        return (self.documents.get("sales_tax") or {}).get("reporting" if self.documents.get("reporting_basis") == "accrual"
+                                                           else "cash", "")
+
+    @property
     def sym(self) -> str:
         return self.config.currency_symbol
 

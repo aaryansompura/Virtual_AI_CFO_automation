@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .workdays import CURRENCY_COUNTRY, SALES_TAX_NAMES, WorkCalendar, find_country
+
 PROFILE_FILENAME = "company_profile.json"
 
 # ISO currency code -> symbol used in reports. Unknown codes are shown as "CODE ".
@@ -50,6 +52,70 @@ DEFAULT_PLANNED_SUBCATEGORIES: tuple[str, ...] = (
     "event", "conference", "sponsorship", "annual", "licence", "license", "renewal", "insurance", "audit",
 )
 DEFAULT_ROUND_NORMAL = ["rent", "event", "insurance", "salar"]   # word starts: rent, events, insurance, salaries
+
+
+def _leaves(obj: Any, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], Any]]:
+    if not isinstance(obj, dict):
+        return [(path, obj)]
+    return [x for k, v in obj.items() for x in _leaves(v, (*path, str(k).strip().lower()))]
+
+
+def _with_nested_settings(data: dict[str, Any]) -> dict[str, Any]:
+    """Fill settings not given at the top level from nested sections of the profile (e.g. books.currency,
+    books.from / to, banking.balance_on_<date>, banking.sanctioned_od_limit). A top-level key always wins."""
+    nested = [(p, v) for p, v in _leaves(data) if len(p) > 1 and v is not None]
+    out = dict(data)
+
+    def number(v: Any) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    def find(pattern: str, ok=lambda v: True) -> Any:
+        return next((v for p, v in nested if re.fullmatch(pattern, p[-1]) and ok(v)), None)
+
+    def fill(key: str, value: Any) -> None:
+        if value is not None and out.get(key) is None:
+            out[key] = value
+
+    fill("company_name", next((v for p, v in nested if p[-1] == "name"
+                               and p[-2] in ("entity", "company", "business", "organisation", "organization")), None))
+    fill("currency", find("currency", lambda v: isinstance(v, str)))
+    if not isinstance(out.get("data_period"), dict) and not (out.get("period_start") and out.get("period_end")):
+        sections: dict[tuple, dict] = {}
+        for p, v in nested:
+            if p[-1] in ("from", "to", "start", "end", "period_start", "period_end") \
+                    and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(v)):
+                sections.setdefault(p[:-1], {})["start" if p[-1] in ("from", "start", "period_start") else "end"] = v
+        whole = next((s for s in sections.values() if len(s) == 2), None)
+        if whole:
+            out["data_period"] = whole
+    start = (out.get("data_period") or {}).get("start") if isinstance(out.get("data_period"), dict) \
+        else out.get("period_start")
+    if start and out.get("opening_cash") is None and out.get("opening_balance") is None \
+            and not isinstance(out.get("starting_capital"), dict):
+        fill("opening_cash", find(r"(?:\w+_)?balance_(?:on|as_on|as_of)_" + re.escape(str(start)), number))
+    fill("credit_limit", find(r"(?:\w+_)?(?:od|overdraft|cash_credit|credit_line)_limit", number))
+    fill("sales_tax_rate", find(r"(?:gst|vat|tax|sales_tax)_rate(?:_on_sales)?", number))
+    # the tax is called what the profile calls it: gst_rate_on_sales -> GST, vat_rate -> VAT
+    named = next((m.group(1) for p, v in nested + [((k,), v) for k, v in data.items()] if number(v)
+                  and (m := re.fullmatch(r"(gst|hst|vat|sales_tax)_rate(?:_on_sales)?", p[-1]))), None)
+    fill("sales_tax_name", {"sales_tax": "sales tax"}.get(named, named.upper()) if named else None)
+    fill("country", find("country", lambda v: isinstance(v, str)))
+    for key, names in (("weekend_days", r"weekend_days|weekly_off(?:s|_days)?"), ("holidays", r"holidays|public_holidays")):
+        fill(key, find(names, lambda v: isinstance(v, list)))
+    # due dates of taxes and other statutory payments: any <name>_due_day / <name>_due_dates in a tax or
+    # compliance section, or in any section when <name> is a tax
+    due = {}
+    for p, v in nested:
+        m = re.fullmatch(r"(\w+?)_due_(?:day|days|date|dates)", p[-1])
+        if m and (number(v) or isinstance(v, list)) and (
+                re.search(r"tax|statutory|compliance", " ".join(p[:-1]))
+                or re.fullmatch(r"gst|vat|hst|pf|epf|esi|tds|tcs|sales_tax|income_tax|advance_tax|payroll_tax", m[1])):
+            due[m[1].replace("_", " ").upper() if len(m[1]) <= 4 else m[1].replace("_", " ")] = v
+    if due:
+        out["statutory_due_days"] = {**due, **(out.get("statutory_due_days") or {})}
+    fill("approval_limit", find(r"(?:\w+_)?approval_limit", number))
+    fill("opening_stock", find(r"opening_(?:stock|inventory)[\w-]*", number))
+    return out
 
 
 @dataclass
@@ -105,6 +171,25 @@ class Config:
                                                # sales channels (many customers), not customers
     volatility_min_mean_to_std: float = 1.0    # coefficient of variation only when |mean| >= this x std
     volatility_std_share_of_opex: float = 0.25  # otherwise volatile when std > this share of average opex
+    credit_limit: float = 0.0                  # overdraft / cash-credit limit: cash may go down to minus this
+    sales_tax_rate: float | None = None        # GST / VAT on sales, to take tax out of tax-inclusive files
+    approval_limit: float | None = None        # single-payment approval limit, for the split-payment test
+    label_pattern_min_share: float = 0.90      # a row with no category takes the label that at least this share of
+                                               # the labelled rows with the same narration pattern carry ...
+    label_pattern_min_count: int = 3           # ... when at least this many of them do (0 = rule off)
+    stream_drop_share: float = 0.25            # a stream or channel this far below its last 3 months, when the
+                                               # rest of the business is not, is a revenue drop
+    opening_stock: float | None = None         # stock at cost on period_start, for cost of goods sold
+    country: str | None = None                 # ISO code or name; else read from the address, else from the currency
+    weekend_days: list | None = None           # e.g. ["Sunday", "2nd Saturday"]; default: the country's weekend
+    holidays: list | None = None               # "YYYY-MM-DD", "MM-DD" (every year) or {"date", "name"}; default: the
+                                               # country's fixed-date national holidays
+    reversal_window_days: int = 30             # a receipt taken back within this many days bounced (0 = test off)
+    statutory_due_days: dict = field(default_factory=dict)     # tax name -> day of the month, or a list of MM-DD
+    statutory_next_working_day: bool = True    # a due date on a day off is met on the next working day
+    sales_tax_name: str | None = None          # GST, VAT ...: the name used in every report
+    working_capital_tolerance: float = 0.20    # receivable / stock / payable days this far from their usual level
+                                               # for the time of year are outside the normal range
 
     @classmethod
     def load(cls, input_dir: Path, output_dir: Path, overrides: dict[str, Any] | None = None) -> "Config":
@@ -123,6 +208,7 @@ class Config:
             raise SettingsError(f"{PROFILE_FILENAME}: counterparty_rules is not supported - classification never "
                                 "uses vendor names. Use classification_rules on the category / sub-category "
                                 "labels, or chart_of_accounts.")
+        data = _with_nested_settings(data)
         cfg._apply(data)
         cfg._apply_profile(data)
         cfg.profile_source = str(profile)
@@ -131,6 +217,7 @@ class Config:
         if "opening_cash" in overrides:
             cfg.opening_cash_source = "--opening-cash (command line)"
         cfg._check_required()
+        cfg._locate(data)
         cfg._check()
         return cfg
 
@@ -204,6 +291,30 @@ class Config:
             self.opening_cash = float(dated[self.period_start])
             self.opening_cash_source = f"{PROFILE_FILENAME} starting_capital.cash_balance_on_{self.period_start}"
 
+    def calendar(self) -> WorkCalendar:
+        if getattr(self, "_calendar", None) is None:
+            self._calendar = WorkCalendar(self.country, self.weekend_days, self.holidays)
+        return self._calendar
+
+    @property
+    def tax_name(self) -> str:
+        return self.sales_tax_name or "sales tax"
+
+    def _locate(self, data: dict[str, Any]) -> None:
+        """Country: the profile's, else the one its address names, else the one that uses its currency."""
+        if self.country:
+            found = find_country(self.country)
+            if not found:
+                raise SettingsError(f"{PROFILE_FILENAME}: country '{self.country}' is not known; use a two-letter "
+                                    "ISO code, e.g. \"IN\"")
+            self.country = found
+        else:
+            places = [v for p, v in _leaves(data) if isinstance(v, str)
+                      and re.search(r"headquarters|address|registered_office|location|^city$", p[-1])]
+            self.country = next((c for v in places if (c := find_country(v))), None) or CURRENCY_COUNTRY.get(self.currency)
+        if not self.sales_tax_name:
+            self.sales_tax_name = SALES_TAX_NAMES.get(self.country)
+
     def build_rules(self) -> "Rules":
         from .classification import Rules
         return Rules(self.chart_of_accounts, self.classification_rules)
@@ -216,7 +327,13 @@ class Config:
                 "classification_rules": len(self.classification_rules or []),
                 "period_start": self.period_start, "period_end": self.period_end,
                 "reporting_basis": self.reporting_basis or "auto",
-                "opening_cash": self.opening_cash, "opening_cash_source": self.opening_cash_source}
+                "opening_cash": self.opening_cash, "opening_cash_source": self.opening_cash_source,
+                "credit_limit": self.credit_limit, "label_pattern_min_share": self.label_pattern_min_share,
+                "label_pattern_min_count": self.label_pattern_min_count,
+                "calendar": self.calendar().summary(), "sales_tax_name": self.tax_name,
+                "reversal_window_days": self.reversal_window_days,
+                "statutory_due_days": dict(self.statutory_due_days or {}),
+                "working_capital_tolerance": self.working_capital_tolerance}
 
     def _check(self) -> None:
         if not 1 <= self.forecast_horizon <= 36:
@@ -225,6 +342,35 @@ class Config:
             raise ValueError("cash_buffer_months cannot be negative")
         if self.date_format not in {"auto", "day-first", "month-first"}:
             raise ValueError("date_format must be 'auto', 'day-first' or 'month-first'")
+        if self.credit_limit < 0:
+            raise SettingsError("credit_limit cannot be negative (give the overdraft limit as a positive amount)")
+        if not 0.5 < self.label_pattern_min_share <= 1:
+            raise SettingsError("label_pattern_min_share must be above 0.5 and at most 1, e.g. 0.90")
+        if self.label_pattern_min_count < 0:
+            raise SettingsError("label_pattern_min_count must be 0 (rule off) or a positive number of rows")
+        if not 0 < self.stream_drop_share < 1:
+            raise SettingsError("stream_drop_share must be a share between 0 and 1, e.g. 0.25")
+        for name in ("weekend_days", "holidays"):
+            if not isinstance(getattr(self, name) or [], list):
+                raise SettingsError(f"{name} must be a list")
+        try:
+            self.calendar()
+        except ValueError as exc:
+            raise SettingsError(f"{PROFILE_FILENAME}: weekend_days / holidays: {exc}") from exc
+        if not 0 <= self.reversal_window_days <= 365:
+            raise SettingsError("reversal_window_days must be between 0 (test off) and 365")
+        if not 0 < self.working_capital_tolerance < 1:
+            raise SettingsError("working_capital_tolerance must be a share between 0 and 1, e.g. 0.20")
+        if not isinstance(self.statutory_due_days or {}, dict):
+            raise SettingsError('statutory_due_days must be an object, e.g. {"GST": 20, "advance tax": ["06-15", "09-15"]}')
+        for name, rule in (self.statutory_due_days or {}).items():
+            ok = (all(re.fullmatch(r"(?:\d{4}-)?(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])", str(d)) for d in rule)
+                  if isinstance(rule, list) and rule else
+                  isinstance(rule, int) and not isinstance(rule, bool) and 1 <= rule <= 31)
+            if not ok:
+                raise SettingsError(f"statutory_due_days: {name} must be a day of the month (1-31) or a list of MM-DD dates")
+        if self.sales_tax_rate is not None and not 0 <= self.sales_tax_rate < 1:
+            raise SettingsError("sales_tax_rate must be a share, e.g. 0.12 for 12%")
         if self.monte_carlo_paths < 100:
             raise ValueError("monte_carlo_paths must be at least 100")
         if self.number_format not in ("indian", "western"):

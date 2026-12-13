@@ -34,17 +34,22 @@ TOLERANCE = 1.0          # currency units: rounding allowed in the reconciliatio
 
 DOC_ALIASES: dict[str, list[str]] = {   # normalised header -> meaning; earlier aliases win
     "doc_id": ["invoiceid", "invoiceno", "invoicenumber", "billid", "billno", "billnumber", "documentid", "docid",
-               "documentno", "documentnumber", "creditnoteid"],
-    "doc_date": ["invoicedate", "billdate", "issuedate", "documentdate", "dateissued", "issuedon", "date"],
+               "documentno", "documentnumber", "creditnoteid", "invno", "invid", "voucherno"],
+    "doc_date": ["invoicedate", "billdate", "issuedate", "documentdate", "dateissued", "issuedon", "invdt", "invdate", "billdt",
+                 "date"],
     "due_date": ["duedate", "paymentduedate", "dueon", "due"],
-    "amount": ["amount", "invoiceamount", "billamount", "totalamount", "total", "grossamount", "amountdue",
-               "netamount", "value"],
+    "terms": ["termsdays", "creditdays", "paymentterms", "terms"],     # days from the issue date to the due date
+    "amount": ["amount", "invoiceamount", "billamount", "invoicevalue", "billvalue", "invoicetotal", "billtotal",
+               "totalamount", "total", "grossamount", "amountdue", "netamount", "value"],
+    "net": ["taxablevalue", "taxableamount", "amountbeforetax", "nettaxable", "subtotal"],   # before sales tax
+    "against": ["againstinvoice", "againstbill", "originalinvoice", "creditedinvoice"],
+    "remarks": ["remarks", "remark", "notes", "note", "comments"],
     "party": ["customer", "customername", "client", "clientname", "vendor", "vendorname", "supplier",
               "suppliername", "party", "partyname", "company"],
     "party_id": ["customerid", "clientid", "vendorid", "supplierid", "partyid", "accountid"],
     "doc_type": ["invoicetype", "billtype", "documenttype", "revenuetype", "type", "category", "product"],
     "status": ["paymentstatus", "status", "state"],
-    "paid_date": ["paymentdate", "paiddate", "datepaid", "settledon", "settlementdate"],
+    "paid_date": ["paymentdate", "paidon", "paiddate", "datepaid", "settledon", "settlementdate"],
 }
 _RECEIVABLE_PARTIES = {"customer", "customername", "client", "clientname"}
 _PAYABLE_PARTIES = {"vendor", "vendorname", "supplier", "suppliername"}
@@ -70,22 +75,13 @@ def map_columns(columns) -> dict[str, str]:
 
 def load_documents(input_dir: Path, roles: dict | None, payments: pd.DataFrame | None,
                    date_format: str = "auto") -> list[dict[str, Any]]:
-    """Find invoice / bill files. payments: ledger rows with a reference_id (any date)."""
-    entries = {e["file"]: e for e in (roles or {}).get("files", [])}
+    """Find invoice / bill files and decide whether each is receivable or payable.
+    payments: ledger rows with a reference_id (any date)."""
     pay = payments if payments is not None else pd.DataFrame(columns=["date", "amount", "reference_id"])
     out = []
-    for src in discover_sources(Path(input_dir)):
-        e = entries.get(src.name)
-        if e and e["role"] not in ("TRANSACTIONAL", "NEEDS_REVIEW"):
-            continue
-        frame, _ = load_source(src)
-        if frame is None or frame.empty:
-            continue
-        cmap = map_columns(frame.columns)
-        if not {"doc_id", "doc_date", "due_date", "amount"} <= set(cmap):
-            continue
-        ids = frame[cmap["doc_id"]].astype(str).str.strip()
-        linked = pay[pay["reference_id"].isin(set(ids))]
+    for doc in read_documents(input_dir, roles, date_format):
+        cmap = doc["columns"]
+        linked = pay[pay["reference_id"].isin(set(doc["frame"]["doc_id"]))]
         if len(linked):
             kind = RECEIVABLE if linked["amount"].sum() > 0 else PAYABLE
             kind_basis = (f"{len(linked)} ledger row(s) reference its IDs and the money moves "
@@ -95,16 +91,43 @@ def load_documents(input_dir: Path, roles: dict | None, payments: pd.DataFrame |
             kind_basis = f"no ledger row references it; party column '{cmap['party']}'"
         else:
             continue
+        out.append({**doc, "kind": kind, "kind_basis": kind_basis, "linked_ledger_rows": int(len(linked))})
+    return out
+
+
+def read_documents(input_dir: Path, roles: dict | None, date_format: str = "auto") -> list[dict[str, Any]]:
+    """Every invoice / bill file as a normalised frame, with its credit notes set apart."""
+    entries = {e["file"]: e for e in (roles or {}).get("files", [])}
+    out = []
+    for src in discover_sources(Path(input_dir)):
+        e = entries.get(src.name)
+        if e and e["role"] not in ("TRANSACTIONAL", "NEEDS_REVIEW"):
+            continue
+        frame, _ = load_source(src)
+        if frame is None or frame.empty:
+            continue
+        cmap = map_columns(frame.columns)
+        if not {"doc_id", "doc_date", "amount"} <= set(cmap) or not {"due_date", "terms"} & set(cmap):
+            continue
+        ids = frame[cmap["doc_id"]].astype(str).str.strip()
         doc_date, _ = parse_dates(frame[cmap["doc_date"]], date_format)
-        due, _ = parse_dates(frame[cmap["due_date"]], date_format)
+        if "due_date" in cmap:
+            due, _ = parse_dates(frame[cmap["due_date"]], date_format)
+        else:
+            days = parse_money_series(frame[cmap["terms"]].astype(str).str.extract(r"(\d+)")[0])
+            due = doc_date + pd.to_timedelta(days.fillna(0), unit="D")
 
         def text(key: str) -> pd.Series:
             return (frame[cmap[key]].fillna("").astype(str).str.strip() if key in cmap
                     else pd.Series("", index=frame.index))
 
+        signed = parse_money_series(frame[cmap["amount"]])
+        net = parse_money_series(frame[cmap["net"]]).abs() if "net" in cmap else signed.abs()
         df = pd.DataFrame({
             "doc_id": ids, "doc_date": doc_date, "due_date": due,
-            "amount": parse_money_series(frame[cmap["amount"]]).abs(),
+            "amount": signed.abs(), "net": net.fillna(signed.abs()),
+            "credit": (signed < 0) | text("doc_type").str.contains("credit note", case=False),
+            "against": text("against"), "remarks": text("remarks"),
             "party": text("party"), "party_id": text("party_id"), "doc_type": text("doc_type"),
             "status": text("status"),
             "paid_date_file": (parse_dates(frame[cmap["paid_date"]], date_format)[0] if "paid_date" in cmap
@@ -113,10 +136,24 @@ def load_documents(input_dir: Path, roles: dict | None, payments: pd.DataFrame |
         df["party"] = df["party"].where(df["party"] != "", df["party_id"])
         bad = df["doc_date"].isna() | df["amount"].isna() | (df["amount"] == 0)
         df["due_date"] = df["due_date"].fillna(df["doc_date"])
-        out.append({"file": src.name, "kind": kind, "kind_basis": kind_basis, "columns": cmap,
-                    "frame": df[~bad].reset_index(drop=True), "rows_dropped": int(bad.sum()),
-                    "linked_ledger_rows": int(len(linked))})
+        df = df[~bad].reset_index(drop=True)
+        credits = _credit_targets(df)
+        out.append({"file": src.name, "columns": cmap,
+                    "frame": df[~df["credit"]].reset_index(drop=True), "credits": credits,
+                    "has_net": "net" in cmap, "rows_dropped": int(bad.sum())})
     return out
+
+
+def _credit_targets(df: pd.DataFrame) -> pd.DataFrame:
+    """Credit notes, each with the document it was set off against: the one whose remarks name the credit note
+    (that is where the customer deducted it), else the document it was issued against."""
+    c = df[df["credit"]].copy()
+    docs = df[~df["credit"]]
+    target = []
+    for r in c.itertuples():
+        named = docs.loc[docs["remarks"].str.contains(r.doc_id, regex=False), "doc_id"]
+        target.append(named.iloc[0] if len(named) else r.against if r.against in set(docs["doc_id"]) else "")
+    return c.assign(target=target).reset_index(drop=True)
 
 
 # ===================================================================================== analysis
@@ -269,6 +306,16 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
     pay = payments[payments["reference_id"].isin(ids)].copy()
     pay["settles"] = sign * pay["amount"]                       # + = pays the document
     pay = pay[pay["date"] < end_excl]
+    # a credit note settles part of the document it was set off against, without cash
+    credits = doc.get("credits")
+    credits = credits[credits["doc_date"] < end_excl] if credits is not None else d.iloc[0:0].assign(target="")
+    cash_pay = pay
+    applied = credits[credits["target"] != ""]
+    if len(applied):
+        pay = pd.concat([pay, pd.DataFrame({"date": applied["doc_date"], "amount": sign * applied["amount"],
+                                            "source": doc["file"], "source_row": 0,
+                                            "reference_id": applied["target"], "settles": applied["amount"]})],
+                        ignore_index=True)
 
     def settled_before(cutoff: pd.Timestamp) -> pd.Series:
         return pay[pay["date"] < cutoff].groupby("reference_id")["settles"].sum()
@@ -278,6 +325,13 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
         paid = settled_before(cutoff).reindex(issued.index, fill_value=0.0)
         return (issued - paid).clip(lower=0.0)
 
+    def overpaid_at(cutoff: pd.Timestamp) -> pd.Series:
+        """Paid beyond the document's value (or before it was issued): not a negative receivable / payable."""
+        issued = d[d["doc_date"] < cutoff].set_index("doc_id")["amount"]
+        paid = settled_before(cutoff)
+        return (paid - issued.reindex(paid.index, fill_value=0.0)).clip(lower=0.0)
+
+    over_change = float(overpaid_at(end_excl).sum() - overpaid_at(start).sum())
     opening = outstanding_at(start)
     closing = outstanding_at(end_excl)
     opening_total, closing_total = float(opening.sum()), float(closing.sum())
@@ -286,7 +340,9 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
     in_period = d[(d["doc_date"] >= start) & (d["doc_date"] < end_excl)]
     linked_in_period = tx[tx["reference_id"].isin(ids)] if "reference_id" in tx else tx.iloc[0:0]
     undocumented = tx[(tx["flow"] == flow) & ~(tx["reference_id"].isin(ids) if "reference_id" in tx else False)]
-    accrual_documented = float(in_period["amount"].sum())
+    cn_period = credits[credits["doc_date"] >= start]
+    accrual_documented = float(in_period["amount"].sum() - cn_period["amount"].sum())
+    unapplied = float(cn_period.loc[cn_period["target"] == "", "amount"].sum())
     cash_documented = float(sign * linked_in_period["amount"].sum())
     undocumented_total = float(sign * undocumented["amount"].sum())
     wrong_class = linked_in_period[linked_in_period["flow"] != flow]
@@ -294,7 +350,8 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
     cash_total = float(sign * tx.loc[tx["flow"] == flow, "amount"].sum())
     change = closing_total - opening_total
 
-    acc_m = in_period.groupby(in_period["doc_date"].dt.to_period("M"))["amount"].sum()
+    acc_m = in_period.groupby(in_period["doc_date"].dt.to_period("M"))["amount"].sum().sub(
+        cn_period.groupby(cn_period["doc_date"].dt.to_period("M"))["amount"].sum(), fill_value=0.0)
     und_m = undocumented.groupby("month")["amount"].sum() * sign
     und_m.index = pd.PeriodIndex(und_m.index.astype(str), freq="M")
     cash_m = tx[tx["flow"] == flow].groupby("month")["amount"].sum() * sign
@@ -312,6 +369,8 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
     by_type = (in_period.assign(t=in_period["doc_type"].replace("", "Documented"))
                .groupby("t")["amount"].sum().sort_values(ascending=False))
     und_by_cat = (undocumented.groupby("category")["amount"].sum() * sign).sort_values(ascending=False)
+    if len(cn_period):
+        by_type["Credit notes"] = -float(cn_period["amount"].sum())
     streams = ([{"stream": f"{k} (documents)", "total": round(float(v), 2)} for k, v in by_type.items()]
                + [{"stream": f"{k} (no document; counted when paid)", "total": round(float(v), 2)}
                   for k, v in und_by_cat.items()])
@@ -328,7 +387,9 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
             month=undocumented["month"].astype(str),
             who=[payer_name(dsc, cp) for dsc, cp in zip(undocumented["description"], undocumented["counterparty"])],
             amount=undocumented["amount"] * sign)
-        for part in (doc_lines, und):
+        notes = cn_period.assign(stream="Credit notes (documents)", amount=-cn_period["amount"],
+                                 month=cn_period["doc_date"].dt.to_period("M").astype(str), who=cn_period["party"])
+        for part in (doc_lines, und, notes):
             for (m, st, who), v in part.groupby(["month", "stream", "who"])["amount"].sum().items():
                 lines.append({"month": m, "stream": st, "party": who, "amount": round(float(v), 2)})
 
@@ -343,8 +404,10 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
             "undocumented_same_both_bases": round(undocumented_total, 2),
             "opening_outstanding": round(opening_total, 2), "closing_outstanding": round(closing_total, 2),
             "change_in_outstanding": round(change, 2),
-            "reconciles": bool(abs(accrual_total - change - cash_total) <= TOLERANCE),
-            "reconciliation_gap": round(accrual_total - change - cash_total, 2),
+            "credit_notes": round(float(cn_period["amount"].sum()), 2),
+            "change_in_overpaid": round(over_change + unapplied, 2),
+            "reconciles": bool(abs(accrual_total - change + over_change + unapplied - cash_total) <= TOLERANCE),
+            "reconciliation_gap": round(accrual_total - change + over_change + unapplied - cash_total, 2),
             "linked_rows_in_other_classes": int(len(wrong_class)),
             "explanation": (
                 f"{'Accrual revenue' if kind == RECEIVABLE else 'Accrual expenses'} counts documents on their issue "
@@ -392,7 +455,7 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
 
     # ---- by party: overdue, last payment, stopped paying
     party_of = d.set_index("doc_id")["party"]
-    pay_party = pay.assign(party=pay["reference_id"].map(party_of))
+    pay_party = cash_pay.assign(party=cash_pay["reference_id"].map(party_of))
     last_paid = pay_party[pay_party["settles"] > 0].groupby("party")["date"].max()
     rows = []
     for party, g in overdue.groupby("party"):
@@ -406,6 +469,11 @@ def analyse_documents(doc: dict[str, Any], payments: pd.DataFrame, tx: pd.DataFr
     rows.sort(key=lambda r: -r["overdue"])
     result["top_overdue"] = rows[:10]
     result["overdue_parties"] = len(rows)
+    over = overpaid_at(end_excl)
+    result["overpaid"] = [{"doc_id": i, "party": party_of.get(i, ""), "amount": round(float(v), 2),
+                           "payments": int((cash_pay["reference_id"] == i).sum()),
+                           "last_payment": str(cash_pay.loc[cash_pay["reference_id"] == i, "date"].max().date())}
+                          for i, v in over[over > TOLERANCE].items()]
     def stopped(r: dict) -> bool:
         if r["days_since_last_payment"] is None:      # never paid: only once the oldest bill is long overdue
             return r["oldest_days_past_due"] >= stopped_paying_days
@@ -463,5 +531,5 @@ def analyse_all(docs: list[dict[str, Any]], payments: pd.DataFrame | None, tx: p
     return out
 
 
-__all__ = ["load_documents", "analyse_documents", "analyse_all", "receipt_schedule", "payment_behaviour", "map_columns", "AGEING_BUCKETS",
+__all__ = ["load_documents", "read_documents", "analyse_documents", "analyse_all", "receipt_schedule", "payment_behaviour", "map_columns", "AGEING_BUCKETS",
            "RECEIVABLE", "PAYABLE"]

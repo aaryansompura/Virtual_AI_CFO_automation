@@ -167,7 +167,7 @@ class ReceivablesPipelineTest(unittest.TestCase):
         for r in bench:
             self.assertIn(r["priority"], ("medium", "low"))
             self.assertIn("(benchmark-based)", r["title"])
-        payroll = next(r for r in bench if r["title"].startswith("Gate hiring"))
+        payroll = next(r for r in bench if r["title"].startswith("Hold new hires"))
         self.assertEqual(payroll.get("priority_before_cap"), "high")
 
     def test_cash_reporting_basis_from_the_profile(self) -> None:

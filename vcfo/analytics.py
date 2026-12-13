@@ -35,10 +35,25 @@ def trend_stats(series: pd.Series) -> dict:
         out["cmgr"] = r2((last / first) ** (1 / periods) - 1, 4)
     if n >= 6:
         out["recent_change"] = r2(safe_div(y[-3:].mean() - y[-6:-3].mean(), abs(y[-6:-3].mean())), 4)
+    out["same_period_last_year"] = same_period_last_year(series)
     rel = safe_div(slope, abs(y.mean())) or 0.0
     out["direction"] = "increasing" if rel > 0.01 else "decreasing" if rel < -0.01 else "flat"
     out["slope_relative_to_mean"] = r2(rel, 4)
     return out
+
+
+def below_usual(x: np.ndarray, rest: np.ndarray, total: np.ndarray, share: float) -> tuple[np.ndarray, np.ndarray]:
+    """(median of the previous 3 months, whether the month is `share` below it when the rest is not)."""
+    usual, below = np.zeros(len(x)), np.zeros(len(x), dtype=bool)
+    for k in range(3, len(x)):
+        usual[k] = float(np.median(x[k - 3:k]))
+        rest_usual = float(np.median(rest[k - 3:k]))
+        # too small to matter, or nothing to compare with
+        if usual[k] < 0.02 * float(np.median(total[k - 3:k])) or usual[k] <= 0 or rest_usual <= 0:
+            continue
+        level, others = x[k] / usual[k], rest[k] / rest_usual
+        below[k] = level <= 1 - share and level <= others * (1 - share)
+    return usual, below
 
 
 def robust_z(values: np.ndarray) -> np.ndarray:
@@ -67,6 +82,26 @@ def robust_z_against(value: float, reference: np.ndarray, min_rel_spread: float 
     if spread > 0:
         return (value - med) / spread
     return 0.0 if value == med else float(np.sign(value - med)) * float("inf")
+
+
+def same_period_last_year(series: pd.Series, window: int = 3) -> dict | None:
+    """The last `window` months against the same months a year earlier, and the change those months made last year on
+    the months before them. None without 12 + window months; the change is None without 12 + 2 x window."""
+    y = np.asarray(series, dtype=float)
+    if len(y) < 12 + window:
+        return None
+    now, then = float(y[-window:].mean()), float(y[-12 - window:-12].mean())
+    if then <= 0:
+        return None
+    before = float(y[-12 - 2 * window:-12 - window].mean()) if len(y) >= 12 + 2 * window else 0.0
+    return {"average": r2(then), "change": r2(now / then - 1, 4),
+            "change_last_year": r2(then / before - 1, 4) if before > 0 else None}
+
+
+def is_seasonal(change: float | None, last_year: dict | None, share: float = 0.5) -> bool:
+    """The same months last year moved the same way, at least `share` as much."""
+    ly = (last_year or {}).get("change_last_year")
+    return bool(change and ly is not None and ly / change >= share)
 
 
 def coefficient_of_variation(series: pd.Series) -> float | None:
